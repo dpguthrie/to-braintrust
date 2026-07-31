@@ -42,7 +42,7 @@ class MigrationProgress:
 
     def retry(self, *, delay: float, reason: str, attempt: int) -> None:
         self.message(
-            f"  Opik throttled or unavailable; retrying in {delay:.0f}s "
+            f"  Source throttled or unavailable; retrying in {delay:.0f}s "
             f"(attempt {attempt}: {reason})"
         )
 
@@ -123,5 +123,6 @@ class RichMigrationProgress(MigrationProgress):
 
     def retry(self, *, delay: float, reason: str, attempt: int) -> None:
         self._progress.console.print(
-            f"  [yellow]Opik request paused for {delay:.0f}s[/yellow] (attempt {attempt}: {reason})"
+            f"  [yellow]Source request paused for {delay:.0f}s[/yellow] "
+            f"(attempt {attempt}: {reason})"
         )

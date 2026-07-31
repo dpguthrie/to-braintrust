@@ -8,15 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from opik_to_bt.checkpoint import Checkpoint
-from opik_to_bt.tuning import RuntimeTuning
+from to_braintrust.checkpoint import Checkpoint
+from to_braintrust.models import Page
+from to_braintrust.tuning import RuntimeTuning
 
-
-@dataclass(frozen=True)
-class Page:
-    number: int
-    items: list[Any]
-    total: int | None = None
+END_CURSOR = "__end__"
 
 
 @dataclass(frozen=True)
@@ -25,11 +21,11 @@ class Partition:
     path: Path
     event_count: int
     bytes: int
-    next_page: int
+    next_cursor: str
     next_offset: int
 
 
-TransformPage = Callable[[list[Any]], Awaitable[Iterable[dict[str, Any]]]]
+TransformPage = Callable[[Iterable[Any]], Awaitable[Iterable[dict[str, Any]]]]
 UploadPartition = Callable[[Partition], Awaitable[None]]
 
 
@@ -55,26 +51,26 @@ async def run_partitioned(
         path: Path | None = None
         size = 0
         event_count = 0
-        first_page: int | None = None
+        first_cursor: str | None = None
         first_offset: int | None = None
-        last_page: int | None = None
-        resume_page = checkpoint.cursor(stream_key)
+        last_next_cursor: str | None = None
+        resume_cursor = checkpoint.cursor(stream_key)
         resume_offset = checkpoint.offset(stream_key)
 
-        async def flush(next_page: int, next_offset: int) -> None:
+        async def flush(next_cursor: str, next_offset: int) -> None:
             nonlocal output, path, size, event_count
-            nonlocal first_page, first_offset, last_page
+            nonlocal first_cursor, first_offset, last_next_cursor
             if output is None or path is None:
                 return
             output.close()
-            key = f"{stream_key}:events:{first_page}.{first_offset}-{next_page}.{next_offset}"
+            key = f"{stream_key}:events:{first_cursor}.{first_offset}-{next_cursor}.{next_offset}"
             await queue.put(
                 Partition(
                     key=key,
                     path=path,
                     event_count=event_count,
                     bytes=size,
-                    next_page=next_page,
+                    next_cursor=next_cursor,
                     next_offset=next_offset,
                 )
             )
@@ -82,14 +78,14 @@ async def run_partitioned(
             path = None
             size = 0
             event_count = 0
-            first_page = None
+            first_cursor = None
             first_offset = None
-            last_page = None
+            last_next_cursor = None
 
         try:
             async for page in pages:
                 transformed = await transform(page.items)
-                offset = resume_offset if page.number == resume_page else 0
+                offset = resume_offset if page.cursor == resume_cursor else 0
                 saw_event = False
                 for index, event in enumerate(transformed):
                     if index < offset:
@@ -97,7 +93,7 @@ async def run_partitioned(
                     saw_event = True
                     encoded = encode_event(event)
                     if output is not None and size + len(encoded) > tuning.partition_bytes:
-                        await flush(page.number, index)
+                        await flush(page.cursor, index)
                     if output is None:
                         temporary = tempfile.NamedTemporaryFile(  # noqa: SIM115
                             mode="wb",
@@ -109,16 +105,16 @@ async def run_partitioned(
                         )
                         output = temporary
                         path = Path(temporary.name)
-                        first_page = page.number
+                        first_cursor = page.cursor
                         first_offset = index
-                    last_page = page.number
+                    last_next_cursor = page.next_cursor
                     output.write(encoded)
                     size += len(encoded)
                     event_count += 1
                 if saw_event and size >= tuning.partition_bytes:
-                    await flush(page.number + 1, 0)
-            if last_page is not None:
-                await flush(last_page + 1, 0)
+                    await flush(page.next_cursor or END_CURSOR, 0)
+            if last_next_cursor is not None or output is not None:
+                await flush(last_next_cursor or END_CURSOR, 0)
             await queue.put(None)
         finally:
             if output is not None and not output.closed:
@@ -132,7 +128,7 @@ async def run_partitioned(
             partition.path.unlink(missing_ok=True)
             checkpoint.set_position(
                 stream_key,
-                partition.next_page,
+                partition.next_cursor,
                 partition.next_offset,
             )
             totals["events"] += partition.event_count

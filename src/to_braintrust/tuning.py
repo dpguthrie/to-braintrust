@@ -5,7 +5,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from opik_to_bt.config import OPIK_MAX_PAGE_SIZE, Settings
+from to_braintrust.config import MAX_PAGE_SIZE, Settings
 
 MIB = 1024 * 1024
 
@@ -40,7 +40,14 @@ class RuntimeTuning:
         )
 
     @classmethod
-    def detect(cls, state_dir: Path, settings: Settings) -> RuntimeTuning:
+    def detect(
+        cls,
+        state_dir: Path,
+        settings: Settings,
+        *,
+        default_page_size: int = MAX_PAGE_SIZE,
+        maximum_page_size: int = MAX_PAGE_SIZE,
+    ) -> RuntimeTuning:
         cpu = max(1, os.cpu_count() or 1)
         memory = _total_memory()
         disk_path = state_dir if state_dir.exists() else state_dir.parent
@@ -53,13 +60,16 @@ class RuntimeTuning:
         # Leave ample headroom for Opik response objects, bt sync, and the OS.
         memory_bound = memory // max(32, resource_workers * buffered * 8)
         disk_bound = free_disk // max(16, resource_workers * buffered * 4)
-        partition_bytes = settings.partition_bytes or min(256 * MIB, memory_bound, disk_bound)
-        partition_bytes = max(16 * MIB, partition_bytes)
+        partition_bytes = (
+            settings.partition_bytes
+            if settings.partition_bytes is not None
+            else max(16 * MIB, min(256 * MIB, memory_bound, disk_bound))
+        )
 
         upload_processes = settings.upload_processes or min(2, max(1, cpu // 4))
         bt_workers = settings.bt_workers or min(16, max(2, cpu // upload_processes))
         return cls(
-            page_size=settings.page_size or OPIK_MAX_PAGE_SIZE,
+            page_size=min(settings.page_size or default_page_size, maximum_page_size),
             partition_bytes=partition_bytes,
             resource_workers=resource_workers,
             buffered_partitions=buffered,

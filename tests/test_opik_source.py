@@ -1,13 +1,17 @@
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 
-from opik_to_bt.opik_source import (
+from to_braintrust.models import CatalogItem, Page, ResourceKind, Window
+from to_braintrust.opik_source import (
     AdaptiveRequestGate,
     OpikSource,
+    _experiment_results,
     retry_delay,
     trace_id_range_filter,
 )
+from to_braintrust.sources.opik import OpikConnector, _selected_trace
 
 
 async def test_page_stream_yields_pages_without_accumulating_results() -> None:
@@ -32,6 +36,32 @@ async def test_page_stream_yields_pages_without_accumulating_results() -> None:
     assert [page.items for page in pages] == [[0, 1], [2, 3], [4]]
     assert [page.total for page in pages] == [5, 5, 5]
     assert requested == [1, 2, 3]
+
+
+def test_experiment_result_flattening_is_lazy() -> None:
+    consumed = 0
+
+    def dataset_items():
+        nonlocal consumed
+        consumed += 1
+        yield {
+            "id": "dataset-item-1",
+            "data": {"question": "Why?"},
+            "experiment_items": [{"id": "result-1"}],
+        }
+
+    results = _experiment_results(dataset_items())
+
+    assert consumed == 0
+    assert next(iter(results)) == {
+        "id": "result-1",
+        "dataset_item_id": "dataset-item-1",
+        "dataset_item_data": {
+            "id": "dataset-item-1",
+            "question": "Why?",
+        },
+    }
+    assert consumed == 1
 
 
 def test_retry_delay_honors_opik_rate_limit_reset() -> None:
@@ -78,7 +108,7 @@ async def test_call_retries_through_shared_adaptive_gate(monkeypatch) -> None:
             raise RateLimited
         return "ok"
 
-    monkeypatch.setattr("opik_to_bt.opik_source.retry_delay", lambda *_: 0.001)
+    monkeypatch.setattr("to_braintrust.opik_source.retry_delay", lambda *_: 0.001)
 
     assert await source._call(endpoint) == "ok"
     assert attempts == 2
@@ -117,3 +147,198 @@ async def test_span_pages_bulk_export_omits_trace_id_filter() -> None:
     ] == []
     assert captured["project_name"] == "project"
     assert "trace_id" not in captured
+
+
+async def test_connector_does_not_send_start_sentinel_as_page_number() -> None:
+    connector = object.__new__(OpikConnector)
+    requested = []
+
+    class Source:
+        async def dataset_item_pages(self, dataset_id, *, start_page):
+            requested.append((dataset_id, start_page))
+            if False:
+                yield
+
+    connector.source = Source()
+    item = CatalogItem(ResourceKind.DATASET, "dataset-1", "golden")
+
+    assert [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(),
+            cursor="__start__",
+        )
+    ] == []
+    assert requested == [("dataset-1", 1)]
+
+
+async def test_connector_filters_experiment_rows_by_date_window() -> None:
+    connector = object.__new__(OpikConnector)
+
+    class Source:
+        async def experiment_item_pages(self, experiment_id, dataset_id, *, start_page):
+            del experiment_id, dataset_id, start_page
+            yield Page(
+                "1",
+                None,
+                [
+                    {
+                        "id": "before",
+                        "created_at": "2025-12-31T23:59:59Z",
+                        "dataset_item_data": {"question": "old"},
+                    },
+                    {
+                        "id": "inside",
+                        "created_at": "2026-01-15T00:00:00Z",
+                        "dataset_item_data": {"question": "current"},
+                    },
+                    {
+                        "id": "at-end",
+                        "created_at": "2026-02-01T00:00:00Z",
+                        "dataset_item_data": {"question": "new"},
+                    },
+                ],
+                1,
+                3,
+            )
+
+    connector.source = Source()
+    item = CatalogItem(
+        ResourceKind.EXPERIMENT,
+        "experiment-1",
+        "candidate",
+        context={"dataset_id": "dataset-1"},
+    )
+
+    pages = [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(
+                start=datetime(2026, 1, 1, tzinfo=UTC),
+                end=datetime(2026, 2, 1, tzinfo=UTC),
+            ),
+            cursor=None,
+        )
+    ]
+
+    assert [event["id"] for event in pages[0].items] == ["opik:experiment-item:inside"]
+
+
+def test_opik_trace_selection_applies_tags_and_error_status() -> None:
+    window = Window(tags=("production",), has_error=True)
+
+    assert _selected_trace(
+        {
+            "tags": ["production", "important"],
+            "error_info": {"message": "failed"},
+        },
+        window,
+    )
+    assert not _selected_trace(
+        {
+            "tags": ["production"],
+            "status": "OK",
+        },
+        window,
+    )
+    assert not _selected_trace(
+        {
+            "tags": ["staging"],
+            "status": "FAILED",
+        },
+        window,
+    )
+
+
+async def test_opik_rejects_unsupported_native_log_filter() -> None:
+    connector = object.__new__(OpikConnector)
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+
+    with pytest.raises(RuntimeError, match="does not support --filter"):
+        async for _ in connector.pages(
+            item,
+            window=Window(raw_filter="custom = true"),
+            cursor=None,
+        ):
+            pass
+
+
+async def test_connector_streams_bulk_span_pages_with_composite_resume_cursor() -> None:
+    connector = object.__new__(OpikConnector)
+    calls = []
+
+    class Source:
+        async def trace_pages(self, project_name, *, start, end, start_page):
+            del project_name, start, end
+            calls.append(("traces", start_page))
+            if start_page <= 1:
+                yield Page(
+                    "1",
+                    "2",
+                    [{"id": "trace-1", "name": "first"}],
+                    1,
+                    2,
+                )
+            yield Page(
+                "2",
+                None,
+                [{"id": "trace-2", "name": "second"}],
+                2,
+                2,
+            )
+
+        async def span_pages_for_traces(
+            self,
+            project_name,
+            *,
+            trace_ids,
+            start,
+            end,
+            start_page,
+        ):
+            del project_name, start, end
+            trace_id = next(iter(trace_ids))
+            calls.append(("spans", trace_id, start_page))
+            if trace_id == "trace-1":
+                if start_page <= 1:
+                    yield Page(
+                        "1",
+                        "2",
+                        [{"id": "span-1", "trace_id": trace_id}],
+                        1,
+                        2,
+                    )
+                yield Page(
+                    "2",
+                    None,
+                    [{"id": "span-2", "trace_id": trace_id}],
+                    2,
+                    2,
+                )
+
+    connector.source = Source()
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+
+    pages = [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(),
+            cursor="trace:1:spans:2",
+        )
+    ]
+
+    assert [page.cursor for page in pages] == [
+        "trace:1:spans:2",
+        "trace:2:roots",
+        "trace:2:spans:1",
+    ]
+    assert next(iter(pages[0].items))["id"] == "opik:span:span-2"
+    assert pages[0].next_cursor == "trace:2:roots"
+    assert calls == [
+        ("traces", 1),
+        ("spans", "trace-1", 2),
+        ("spans", "trace-2", 1),
+    ]

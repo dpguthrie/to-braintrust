@@ -1,7 +1,7 @@
 variable "name" {
   description = "Name prefix for the migration runner."
   type        = string
-  default     = "opik-to-bt"
+  default     = "to-braintrust"
 }
 
 variable "instance_type" {

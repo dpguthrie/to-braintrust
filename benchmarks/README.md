@@ -1,7 +1,7 @@
 # Partition pipeline benchmark
 
 This benchmark isolates transformation, NDJSON construction, partition
-rotation, and local staging. It deliberately excludes Opik network time and
+rotation, and local staging. It deliberately excludes source network time and
 `bt sync` network time so those external systems do not hide pipeline costs.
 Every result is the median of three fresh processes on arm64 macOS 26.5.2 with
 Python 3.13.13.
@@ -10,15 +10,15 @@ Python 3.13.13.
 
 | Workload | Version | Events/s | Peak RSS | Largest partition | Elapsed |
 |---|---|---:|---:|---:|---:|
-| 3 × 2,000 records, 32 KiB payload | `main` | 9,616 | 323.91 MiB | 62.67 MiB | 0.624 s |
-| 3 × 2,000 records, 32 KiB payload | incremental staging | 18,024 | 228.72 MiB | 31.99 MiB | 0.333 s |
-| 20 × 2,000 records, 2 KiB payload | `main` | 108,462 | 167.48 MiB | 28.57 MiB | 0.369 s |
-| 20 × 2,000 records, 2 KiB payload | incremental staging | 209,643 | 50.45 MiB | 32.00 MiB | 0.191 s |
+| 3 × 2,000 records, 32 KiB payload | historical materialized pipeline | 9,616 | 323.91 MiB | 62.67 MiB | 0.624 s |
+| 3 × 2,000 records, 32 KiB payload | lazy incremental staging | 18,554 | 228.53 MiB | 31.99 MiB | 0.323 s |
+| 20 × 2,000 records, 2 KiB payload | historical materialized pipeline | 108,462 | 167.48 MiB | 28.57 MiB | 0.369 s |
+| 20 × 2,000 records, 2 KiB payload | lazy incremental staging | 201,787 | 49.33 MiB | 32.00 MiB | 0.198 s |
 
-For the oversized-page workload, incremental staging increased throughput by
-87%, reduced peak RSS by 29%, and kept every multi-event partition below the
-32 MiB target. For the smaller-record workload, it increased throughput by 93%
-and reduced peak RSS by 70%.
+For the oversized-page workload, lazy incremental staging increased throughput
+by 93%, reduced peak RSS by 29%, and kept every multi-event partition below the
+32 MiB target. For the smaller-record workload, it increased throughput by 86%
+and reduced peak RSS by 71%.
 
 The speedup comes from serializing each transformed event once and using the
 resulting staging file directly as `bt sync` input. The old path serialized

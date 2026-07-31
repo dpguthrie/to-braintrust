@@ -8,8 +8,8 @@ import os
 import shutil
 from pathlib import Path
 
-from opik_to_bt.config import Settings
-from opik_to_bt.tuning import RuntimeTuning
+from to_braintrust.config import Settings
+from to_braintrust.tuning import RuntimeTuning
 
 
 class BtSyncTarget:
@@ -132,7 +132,11 @@ class BtSyncTarget:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            output, _ = await process.communicate()
+            try:
+                output, _ = await process.communicate()
+            except BaseException:
+                await _stop_process(process)
+                raise
             return_code = process.returncode
         if return_code:
             details = output.decode(errors="replace").strip()
@@ -141,3 +145,17 @@ class BtSyncTarget:
                 + (f":\n{details}" if details else "")
             )
         path.unlink(missing_ok=True)
+
+
+async def _stop_process(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except TimeoutError:
+        process.kill()
+        await process.wait()

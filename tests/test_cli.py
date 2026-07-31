@@ -1,6 +1,6 @@
 from typer.testing import CliRunner
 
-from opik_to_bt.cli import app
+from to_braintrust.cli import app
 
 
 def test_migration_is_the_top_level_bt_only_command() -> None:
@@ -14,8 +14,8 @@ def test_migration_is_the_top_level_bt_only_command() -> None:
     assert "--writer" not in result.output
 
 
-def test_migrate_subcommand_is_not_accepted() -> None:
+def test_unknown_source_is_rejected() -> None:
     result = CliRunner().invoke(app, ["migrate"])
 
     assert result.exit_code != 0
-    assert "unexpected extra argument" in result.output.lower()
+    assert "unknown source" in result.output.lower()

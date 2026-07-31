@@ -1,258 +1,282 @@
-# Opik → Braintrust migrator
+# to-braintrust
 
-A resumable Python 3.13 CLI for moving Opik datasets, experiments, and
-traces/spans into Braintrust. It supports Opik Cloud or self-hosted Opik and
-Braintrust US, EU, or self-hosted deployments.
+Migrate datasets, experiments, and logs from Opik, Langfuse, LangSmith, or
+Arize into Braintrust. The migrator runs inside your infrastructure and writes
+only to the Braintrust destination you configure; source data never passes
+through a hosted migration service.
 
-## What it migrates
+## Prerequisites
 
-| Opik | Braintrust | Selection |
-|---|---|---|
-| Projects | Projects | `--projects` |
-| Datasets and items | Datasets and records | `--datasets` |
-| Experiments and results | Experiments and events | `--experiments`, `--start`, `--end` |
-| Traces and spans | Project logs | `--start`, `--end` |
+- Python 3.13 and [`uv`](https://docs.astral.sh/uv/)
+- Braintrust CLI 0.14.0 or newer
+- Read credentials for the selected source and write credentials for Braintrust
 
-`--start` is inclusive and `--end` is exclusive. Dates apply to experiment
-creation time and root trace start time; all child spans of a selected trace are
-preserved. Datasets are not inherently time-bounded.
+Install the Braintrust CLI if it is not already available:
 
-## How it scales
-
-The migrator does not download a complete resource before uploading it. It
-operates as a bounded pipeline:
-
-```text
-Opik pages → incremental transform/staging → bt sync → checkpoint
+```bash
+curl -fsSL https://bt.dev/cli/install.sh | bash
+bt --version
 ```
 
-Extraction and upload overlap. Each transformed event is serialized once into
-a rolling NDJSON staging file; the file rotates at the partition target even in
-the middle of a large Opik page. Ready partitions live on staging disk rather
-than in memory while they wait for `bt sync`. Independent projects, datasets,
-and experiments run concurrently, while bounded queues prevent memory or disk
-usage from growing with the total migration size. Dataset migrations complete
-before dependent experiments.
-
-Opik traces and spans are separate resources. The migrator paginates each
-project-wide endpoint in bulk: each trace page becomes a bounded chunk, then one
-paginated span scan retrieves the children for that entire chunk. A UUIDv7
-trace-ID range lets Opik prune the span scan efficiently, and exact membership
-is checked client-side. Traces become Braintrust root spans; spans become child
-spans using their existing `trace_id` and `parent_span_id`. The migrator never
-issues one span request per trace.
-
-Runtime settings are automatic. The migrator uses 2,000-record pages—the
-maximum Opik documents for its streaming search APIs—to minimize requests, then
-considers available CPU, memory, and staging disk to choose partition size,
-resource concurrency, upload slots, and `bt sync` workers. Users select *what*
-to migrate; the tool manages *how* it moves the data.
-
-When `--end` is omitted, the tool records the run's start time as a stable
-snapshot boundary for logs and experiments. New Opik activity cannot shift
-subsequent pages during a long migration or change the scope of a resumed run.
-
-The terminal shows extraction pages, row counts, upload partitions, and elapsed
-time for every active stream. Successful `bt sync` subprocess output is folded
-into this display; full output is retained in the error if a push fails.
-
-Each immutable partition has:
-
-- stable Braintrust event IDs;
-- a durable source-page and in-page event cursor;
-- independent `bt sync` state;
-- bounded retry and upload behavior.
-
-Opik requests share an adaptive request gate. When Opik returns `429` or a
-transient server error, the migrator honors the server's reset window, adds
-jitter, slows concurrent streams, and reports the pause in the terminal before
-continuing automatically.
-
-After a successful `bt sync` upload, the temporary NDJSON partition is removed.
-Checkpoint and `bt sync` state remain under `.opik-to-bt/`. An interrupted run
-restarts after the last uploaded event, including when that position is in the
-middle of an Opik page.
-
-All uploads go through
-[`bt sync`](https://www.braintrust.dev/docs/reference/cli/sync), which provides
-parallel, byte-bounded uploads, retries, and resumable upload state.
-
-## Quick start
-
-Install [uv](https://docs.astral.sh/uv/) and `bt >= 0.14.0` using the
-[Braintrust CLI](https://www.braintrust.dev/docs/reference/cli/quickstart):
+The checked-in `.python-version` lets `uv` select Python 3.13 automatically.
 
 ```bash
 uv sync
 cp .env.example .env
+uv run to-braintrust langfuse --dry-run
+uv run to-braintrust langfuse --start 2026-01-01
 ```
 
-Set `OPIK_API_KEY` and `OPIK_WORKSPACE` in `.env`, then authenticate `bt` against
-the destination or set `BRAINTRUST_API_KEY`. Change `OPIK_URL` and
-`BRAINTRUST_URL` for self-hosted deployments.
+The CLI intentionally has no migration subcommand: `to-braintrust <source>` is
+the complete common path.
 
-Preview the selected scope:
+## Supported sources
+
+| Source | Datasets | Experiments | Logs | Configurable API host |
+|---|---:|---:|---:|---:|
+| Opik | ✓ | ✓ | ✓ | ✓ |
+| Langfuse | ✓ | ✓ (v4+) | ✓ | ✓ |
+| LangSmith | ✓ | ✓ | ✓ | ✓ |
+| Arize | ✓ | ✓ | ✓ | ✓ |
+
+Source-specific IDs, metadata, token usage, costs, timing, hierarchy, errors,
+and numeric scores are retained wherever the source API exposes them.
+Datasets become Braintrust datasets, experiment runs become Braintrust
+experiments, and traces/runs/observations/spans become Braintrust root and
+child spans. Numeric feedback in `[0, 1]` becomes a Braintrust score; other
+numeric measurements become metrics, while comments, labels, and source
+details remain in source-namespaced metadata. Categorical feedback is retained
+as a scorer span with its original value rather than being coerced into a
+numeric score.
+
+## How it scales
+
+The migrator never downloads a complete resource before uploading it:
+
+```text
+source page → map one event at a time → rolling NDJSON → bt sync → checkpoint
+```
+
+- Each connector uses the source's native bulk pagination, including opaque
+  cursors where available.
+- Events are serialized once into rolling staging files. A large source page
+  is split between events at the partition target.
+- Ready partitions live on disk, not in memory.
+- Extraction overlaps `bt sync`, and independent resources run concurrently
+  within automatically selected bounds.
+- Checkpoints include both the source cursor and the event offset within that
+  page.
+- Retries honor `Retry-After`, use jittered exponential backoff, and coordinate
+  request concurrency.
+- Stable destination IDs make safe replay idempotent.
+
+The automatic page target uses each bulk endpoint's documented maximum:
+2,000 for Opik, 1,000 for Langfuse v2 observations, 100 for LangSmith, and
+500 for Arize. Langfuse's numbered dataset endpoints and its experiment and
+score endpoints are capped independently at 100.
+
+Only one source response page and one event being serialized must fit in
+memory. Rolling partition disk usage is bounded by active and buffered
+partitions. LangSmith and Arize additionally maintain a compact SQLite lookup
+when experiment runs reference dataset examples by ID; that cache can grow
+with the referenced datasets, but it remains on disk rather than in memory.
+
+## Select and route data
+
+Flags handle the common cases:
 
 ```bash
-uv run opik-to-bt \
-  --projects support-bot \
+uv run to-braintrust langsmith \
+  --projects production,staging \
+  --resources logs,experiments \
+  --experiments candidate-v4 \
   --start 2026-01-01 \
-  --end 2026-02-01 \
-  --dry-run
+  --end 2026-04-01
 ```
 
-Run the migration:
+Send everything selected to one Braintrust project:
 
 ```bash
-uv run opik-to-bt \
-  --projects support-bot \
-  --start 2026-01-01 \
-  --end 2026-02-01
+uv run to-braintrust arize \
+  --resources all \
+  --destination-project "Imported from Arize"
 ```
 
-Resources default to `all`. Optional semantic filters remain available:
+For repeatable or resource-specific routing, use a TOML file:
 
 ```bash
-uv run opik-to-bt \
-  --projects support-bot \
-  --resources datasets,experiments,logs \
-  --datasets golden-set,edge-cases \
-  --experiments baseline,v2 \
-  --start 2026-01-01 \
-  --end 2026-02-01
+uv run to-braintrust --config migration.toml
 ```
 
-No performance flags are required. Keep `.opik-to-bt/` when moving or
-restarting the job. Use `--no-resume` only when intentionally ignoring importer
-completion markers. This also starts fresh `bt sync` upload state; stable event
-IDs make the replay overwrite-safe.
+```toml
+source = "langfuse"
 
-## Configuration
+[selection]
+resources = ["datasets", "experiments", "logs"]
+projects = ["Support Agent"]
+datasets = ["support-golden", "safety"]
+experiments = ["candidate-v4"]
+start = "2026-01-01T00:00:00Z"
+end = "2026-04-01T00:00:00Z"
+tags = ["production"]
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `OPIK_URL` | `https://www.comet.com/opik/api` | Opik Cloud/self-hosted API |
-| `OPIK_API_KEY` | — | Opik API key |
-| `OPIK_WORKSPACE` | — | Opik workspace |
-| `BRAINTRUST_URL` | `https://api.braintrust.dev` | Braintrust US/EU/self-hosted API |
-| `BRAINTRUST_API_KEY` | profile or environment | Braintrust authentication |
+# Rules are evaluated in order. Omitted match fields are wildcards.
+[[routes]]
+resource = "logs"
+source_project = "Support Agent"
+destination_project = "Support Agent — production"
 
-Operational overrides exist through `OPIK_TO_BT_*` environment variables for
-support and unusual deployments, but are deliberately omitted from the normal
-workflow. See [Advanced configuration](#advanced-configuration) for every
-selection, connection, retry, and performance control.
+[[routes]]
+resource = "datasets"
+source_name = "support-golden"
+destination_project = "Support Agent — evaluation"
+destination_name = "golden"
 
-## Run in a container
+[[routes]]
+resource = "experiments"
+destination_project = "Support Agent — evaluation"
+```
 
-The image includes `bt` 0.14.0:
+See [`migration.example.toml`](migration.example.toml) for a complete template.
+Use `--dry-run` to verify the resolved inventory and routes before any
+Braintrust write.
+
+## Credentials and endpoints
+
+Set only the credentials for the selected source:
 
 ```bash
-docker build -t opik-to-bt .
-docker run --rm --env-file .env -v "$PWD/.opik-to-bt:/app/.opik-to-bt" \
-  opik-to-bt --projects support-bot --resources all
+# Braintrust destination
+BRAINTRUST_API_KEY=...
+BRAINTRUST_URL=https://api.braintrust.dev
+
+# Opik
+OPIK_API_KEY=...
+OPIK_WORKSPACE=...
+OPIK_URL=https://www.comet.com/opik/api
+
+# Langfuse project key pair
+LANGFUSE_PUBLIC_KEY=...
+LANGFUSE_SECRET_KEY=...
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+
+# LangSmith
+LANGSMITH_API_KEY=...
+LANGSMITH_WORKSPACE_ID=...
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+
+# Arize
+ARIZE_API_KEY=...
+ARIZE_URL=https://api.arize.com
 ```
 
-## Run on AWS
+The endpoint variables support regional, VPC, and self-hosted deployments.
+Langfuse keys are project-scoped, so migrate one Langfuse project/key pair per
+state directory. Langfuse logs and datasets support the v3 compatibility
+endpoints; experiment migration requires the bulk Experiments API in Langfuse
+v4. Braintrust authentication may also come from an existing authenticated
+`bt` profile.
 
-The [Terraform example](infra/aws/) creates an outbound-only Graviton EC2 runner
-with no inbound SSH rule. It installs Python 3.13, `uv`, and `bt`, and is
-accessed through Systems Manager. Its encrypted gp3 root volume holds rolling
-partitions and checkpoints; it does not need enough space for the entire source
-dataset.
+## Resume and snapshot behavior
 
-The defaults are intended for sustained migrations and can be changed through
-Terraform variables. Stop rather than terminate the instance if the checkpoint
-must remain on its root volume.
+State is stored under `.to-braintrust/<source>/` by default. Preserve this
+directory when running in Docker or on a temporary machine.
 
-## Mapping notes
+Treat the state directory as sensitive. Rolling partitions contain source rows
+until their upload succeeds, and LangSmith or Arize experiment joins can leave
+dataset examples in `source-cache.sqlite` for resume. Use encrypted storage,
+restrict filesystem permissions, and remove the state directory after the
+migration has been verified.
 
-- Opik trace and span relationships become Braintrust root spans and child
-  spans. Opik LLM/tool/guardrail types map to Braintrust
-  `llm`/`tool`/`classifier`; other spans map to `task`.
-- Opik feedback in Braintrust's score range `[0, 1]` becomes scores. Numeric
-  feedback outside that range becomes a custom metric and the original
-  feedback objects are retained under `metadata.opik`.
-- Test-suite results become one stable `Test suite passed` binary score per
-  item (`1` for passed and `0` for failed). Suite-level and item-level
-  assertions may differ by row, so assertion text is not used as a Braintrust
-  score name. The full assertion breakdown, pass count, Opik status, and
-  execution policy are retained on the scorer span metadata. Regular Opik
-  feedback remains mapped to separate Braintrust scores.
-- Experiment inputs and outputs preserve Opik's existing structured objects
-  (for example, `{"question": ...}` and `{"answer": ...}`). If an older Opik
-  response omits the explicit input object, all non-reserved dataset fields are
-  used as the Braintrust input rather than assuming particular field names.
-- Opik duration and time-to-first-token values are converted from milliseconds
-  to seconds. Trace and span end times are derived from Opik's measured duration
-  when available, avoiding open-ended Braintrust spans when Opik omits
-  `end_time`. When a trace has children, its timing uses the child-span envelope
-  so a stale reused Opik trace timestamp cannot inflate the Braintrust timeline.
-  Token usage is normalized to Braintrust's canonical metric names, and Opik's
-  estimated USD cost becomes `metrics.estimated_cost`.
-- Trace-level usage and cost are aggregates of their spans. When child spans
-  are present, only the span metrics use Braintrust's canonical names so trace
-  summaries do not double-count them; the Opik trace aggregates remain under
-  `metadata.opik`.
-- Cross-object dataset origin IDs are omitted because the destination dataset
-  ID is resolved internally by `bt sync`.
-- Source identifiers and unmapped context are retained under `metadata.opik`.
+When `--end` is omitted, the run start is checkpointed as a stable upper
+boundary for experiments and logs. An interrupted migration therefore resumes
+the same snapshot rather than including newly arriving data.
 
-Dataset version history is not included. A future opt-in mode could map Opik
-item history to Braintrust dataset snapshots.
+`Ctrl+C` is safe. Re-run the same command to resume. `--no-resume` ignores
+importer completion markers and passes `--fresh` to `bt sync`.
+
+## Containers and AWS
+
+```bash
+docker build -t to-braintrust .
+docker run --rm --env-file .env \
+  -v "$PWD/.to-braintrust:/app/.to-braintrust" \
+  -v "$PWD/migration.toml:/app/migration.toml:ro" \
+  to-braintrust --config migration.toml
+```
+
+The [`infra/aws`](infra/aws/) Terraform example creates an outbound-only
+Graviton EC2 runner with an encrypted gp3 volume and Systems Manager access.
+API keys are deliberately excluded from Terraform variables and state. This
+lets customers run the migration in their own account, VPC, and
+secret-management workflow. Size the attached volume for buffered partitions
+plus any LangSmith or Arize dataset lookup cache.
 
 ## Advanced configuration
 
-The automatic runtime is appropriate for most migrations. The controls below
-are useful for narrowing scope, integrating self-hosted deployments, or tuning
-a constrained or rate-limited runner. Settings are read from the process
-environment first, then `.env`, then the defaults shown below.
-
-### CLI flags
-
 | Flag | Default | Controls |
 |---|---:|---|
-| `--projects NAME[,NAME...]` | All projects | Limits the migration to exact Opik project names. |
-| `--resources all\|datasets,experiments,logs` | `all` | Selects resource types. Any comma-separated subset of `datasets`, `experiments`, and `logs` is valid. |
-| `--datasets NAME[,NAME...]` | All datasets | Limits datasets by exact name within the selected projects. This does not select experiments that reference an excluded dataset. |
-| `--experiments NAME[,NAME...]` | All experiments | Limits experiments by exact name within the selected projects. |
-| `--start ISO-8601` | No lower bound | Inclusive UTC lower bound for experiment creation time and root-trace start time. A timezone-free value is interpreted as UTC. It does not filter datasets. |
-| `--end ISO-8601` | Run-start snapshot | Exclusive UTC upper bound for experiments and logs. When omitted, the run start is checkpointed and reused on resume so new Opik data cannot move the boundary. |
-| `--state-dir PATH` | `.opik-to-bt` | Stores the checkpoint, rolling NDJSON partitions, and `bt sync` state. Preserve this directory to resume, including when running in Docker or on another machine. |
-| `--resume` / `--no-resume` | `--resume` | Reuses importer checkpoints and `bt sync` state. `--no-resume` ignores importer completion markers and passes `--fresh` to `bt sync`; stable event IDs keep replay overwrite-safe. |
-| `--dry-run` / `--no-dry-run` | `--no-dry-run` | Inventories the selected scope without checking Braintrust authentication or writing destination data. |
-
-`--help`, `--install-completion`, and `--show-completion` are standard CLI
-utility flags and do not affect migration behavior.
-
-### Connection and authentication variables
-
-| Environment variable | Default | Controls |
-|---|---:|---|
-| `OPIK_URL` | `https://www.comet.com/opik/api` | Opik API base URL. Set this for self-hosted Opik. A trailing slash is removed automatically. |
-| `OPIK_API_KEY` | Unset | Opik API key. |
-| `OPIK_WORKSPACE` | Unset | Opik workspace used by the SDK. |
-| `BRAINTRUST_URL` | `https://api.braintrust.dev` | Braintrust API base URL passed to `bt sync`. Set this for the EU endpoint or a self-hosted deployment. |
-| `BRAINTRUST_API_KEY` | Unset | Braintrust API key inherited by `bt sync`. When unset, `bt` uses its existing authenticated profile. |
-
-### Reliability and performance variables
-
-These are advanced overrides. Leaving them unset lets the migrator size itself
-from the runner's CPU, memory, and free staging disk.
+| `SOURCE` argument | Config value | One of `opik`, `langfuse`, `langsmith`, or `arize`. |
+| `--config PATH` | Unset | TOML selection and routing rules. Explicit flags override selection fields. |
+| `--projects NAMES` | All | Exact source project or space names. Global datasets are not removed by this filter. |
+| `--resources TYPES` | `all` | Comma-separated `datasets`, `experiments`, and/or `logs`. |
+| `--datasets NAMES` | All | Exact dataset names. |
+| `--experiments NAMES` | All | Exact experiment names. |
+| `--start TIME` | No lower bound | Inclusive boundary for experiment creation, experiment rows, and log/span start time. Undated source rows are retained. |
+| `--end TIME` | Run snapshot | Exclusive boundary for experiment creation, experiment rows, and log/span start time. |
+| `--tags TAGS` | All | Requires every listed tag for Opik, Langfuse, and LangSmith logs. For Arize, use its native `--filter` syntax. |
+| `--errors-only/--success-only` | All | Restricts logs by source error status. It composes with native LangSmith and Arize filters. |
+| `--filter EXPR` | Unset | Source-native Langfuse v4, LangSmith FQL, or Arize span filter. Opik rejects this flag instead of silently ignoring it. |
+| `--destination-project NAME` | Source project or `<Source> import` | Sends every selected resource to one Braintrust project unless a TOML route matches first. |
+| `--state-dir PATH` | `.to-braintrust/<source>` | Checkpoints, rolling partitions, and independent `bt sync` state. |
+| `--resume/--no-resume` | Resume | Reuse or restart importer and `bt sync` state. |
+| `--dry-run` | Off | Resolve inventory and routes without checking or writing Braintrust. |
 
 | Environment variable | Effective default | Controls |
 |---|---:|---|
-| `OPIK_TO_BT_TIMEOUT_SECONDS` | `60` | Per-request Opik HTTP timeout in seconds. Must be greater than zero. |
-| `OPIK_TO_BT_RETRY_ATTEMPTS` | `8` | Maximum total attempts for a retryable Opik request. The shared request gate honors server reset headers and applies bounded exponential backoff with jitter. |
-| `OPIK_TO_BT_PAGE_SIZE` | `2000` | Opik records requested per page (`1`–`2000`). The maximum minimizes API requests. Lower it only when the source response objects themselves are too large for the runner; transformed events are staged incrementally. Do not change it after a stream has checkpointed beyond page 1 unless starting fresh. |
-| `OPIK_TO_BT_PARTITION_BYTES` | Automatic, up to `256 MiB` | Target uncompressed NDJSON bytes per immutable `bt sync` partition; override values are specified in bytes. The automatic value is bounded by memory and free disk; the effective minimum is `16 MiB`. Partitions rotate between events, so only a single event larger than the target can produce an oversized partition. |
-| `OPIK_TO_BT_RESOURCE_WORKERS` | `min(8, max(2, CPU/2))` | Maximum concurrent resource jobs and Opik request slots (`1`–`64`). Higher values improve extraction concurrency but increase API pressure and memory use. |
-| `OPIK_TO_BT_BUFFERED_PARTITIONS` | `2` | Ready-to-upload partition files buffered per active stream (`1`–`8`). Higher values allow more extraction/upload overlap at the cost of staging disk; partition contents are not held in memory. |
-| `OPIK_TO_BT_UPLOAD_PROCESSES` | `min(2, max(1, CPU/4))` | Concurrent `bt sync` subprocesses across the migration (`1`–`16`). |
-| `OPIK_TO_BT_BT_WORKERS` | `min(16, max(2, CPU/upload processes))` | Parallel workers passed to each `bt sync push` process (`1`–`64`). Approximate maximum upload concurrency is upload processes multiplied by these workers. |
+| `BRAINTRUST_API_KEY` | Active `bt` profile | Braintrust destination authentication. |
+| `BRAINTRUST_URL` / `BRAINTRUST_API_URL` | `https://api.braintrust.dev` | Braintrust API host passed to `bt sync`. |
+| `OPIK_API_KEY` | Unset | Opik Cloud authentication; may be omitted when the self-hosted endpoint permits it. |
+| `OPIK_WORKSPACE` | Unset | Opik Cloud workspace. |
+| `OPIK_URL` | `https://www.comet.com/opik/api` | Opik Cloud or self-hosted API host. |
+| `LANGFUSE_PUBLIC_KEY` | Required for Langfuse | Langfuse project public key. |
+| `LANGFUSE_SECRET_KEY` | Required for Langfuse | Langfuse project secret key. |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Langfuse region or self-hosted API host. |
+| `LANGSMITH_API_KEY` | Required for LangSmith | LangSmith API authentication. |
+| `LANGSMITH_WORKSPACE_ID` | Key's default workspace | LangSmith workspace/tenant header. |
+| `LANGSMITH_ENDPOINT` | `https://api.smith.langchain.com` | LangSmith Cloud, hybrid, or self-hosted API host. |
+| `ARIZE_API_KEY` | Required for Arize | Arize API authentication. |
+| `ARIZE_URL` | `https://api.arize.com` | Arize global, regional, or custom API host. |
+| `TO_BRAINTRUST_TIMEOUT_SECONDS` | `60` | Per-request source HTTP timeout. |
+| `TO_BRAINTRUST_RETRY_ATTEMPTS` | `8` | Total attempts for retryable source requests. |
+| `TO_BRAINTRUST_PAGE_SIZE` | Source-specific | Requested source records per page, capped at the connector's supported maximum. |
+| `TO_BRAINTRUST_PARTITION_BYTES` | Automatic, up to `256 MiB` | Target uncompressed NDJSON size. Only one individually oversized event can exceed it. |
+| `TO_BRAINTRUST_RESOURCE_WORKERS` | `min(8, max(2, CPU/2))` | Concurrent resource jobs and source request slots. |
+| `TO_BRAINTRUST_BUFFERED_PARTITIONS` | `2` | Ready partition files buffered per active resource. |
+| `TO_BRAINTRUST_UPLOAD_PROCESSES` | `min(2, max(1, CPU/4))` | Concurrent `bt sync` subprocesses. |
+| `TO_BRAINTRUST_BT_WORKERS` | `min(16, max(2, CPU/uploads))` | Workers passed to each `bt sync push`. |
 
-The CLI prints the resolved resource-worker, upload-slot, and partition-size
-values at startup. If a resume fails because `OPIK_TO_BT_PAGE_SIZE` changed,
-restore the original value or use a new `--state-dir`.
+Standard `bt` variables such as `BRAINTRUST_PROFILE`,
+`BRAINTRUST_ORG_NAME`, and `BRAINTRUST_CA_CERT` are passed through to every
+upload subprocess.
+
+## Adding another source
+
+The extension surface is intentionally small:
+
+1. Subclass `SourceConnector` in `src/to_braintrust/sources/`.
+2. Register it with `@registry.register`.
+3. Return a catalog of the requested, independently migratable datasets,
+   experiments, and log projects.
+4. Yield cursor-aware pages containing Braintrust event dictionaries.
+
+The connector owns credentials, API calls, pagination, and mapping, while the
+shared HTTP helper supplies bounded concurrency, retries, and backoff. It does
+not reimplement selection, routing, staging, upload concurrency, checkpointing,
+or uploads. Fixture tests can exercise a connector without source credentials
+or Braintrust access. See
+[`docs/adding-a-source.md`](docs/adding-a-source.md) for a complete connector
+skeleton and checklist.
 
 ## Development
 
@@ -263,5 +287,5 @@ uv run pytest
 uv build
 ```
 
-The repeatable synthetic partition benchmark and the latest before/after
-results are documented in [`benchmarks/README.md`](benchmarks/README.md).
+The synthetic partition benchmark is documented in
+[`benchmarks/README.md`](benchmarks/README.md).

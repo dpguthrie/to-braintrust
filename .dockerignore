@@ -1,7 +1,14 @@
 .git
 .env
 .venv
-.opik-to-bt
+.to-braintrust
+.terraform
+**/.terraform
+infra
+tests
+benchmarks
+docs
+migration.example.toml
 .pytest_cache
 .ruff_cache
 __pycache__

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from opik_to_bt.util import as_dict, compact, isoformat, jsonable, unix_seconds
+from to_braintrust.util import as_dict, compact, isoformat, jsonable, unix_seconds
 
 
 def source_id(prefix: str, value: Any) -> str:
@@ -195,6 +195,8 @@ def experiment_event(item: Any) -> dict[str, Any]:
     output = raw.get("evaluation_task_output")
     if output is None:
         output = raw.get("output")
+    start_value = raw.get("start_time") or raw.get("created_at")
+    timing = timing_metrics({**raw, "start_time": start_value})
     event = {
         "id": event_id,
         "span_id": event_id,
@@ -206,6 +208,7 @@ def experiment_event(item: Any) -> dict[str, Any]:
         "expected": data.get("expected_output", data.get("expected")),
         "output": output,
         "metrics": {
+            **timing,
             **feedback_metrics,
             **standard_metrics(raw, include_duration=True),
         },
@@ -218,6 +221,7 @@ def experiment_event(item: Any) -> dict[str, Any]:
                 "feedback_scores": raw.get("feedback_scores") or raw.get("scores"),
             },
         },
+        "created": isoformat(start_value),
     }
     return compact(event)
 

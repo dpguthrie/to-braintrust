@@ -3,14 +3,15 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "opik-to-bt"
+name = "to-braintrust"
 version = "0.1.0"
-description = "Migrate Opik datasets, experiments, and traces to Braintrust"
+description = "Migrate datasets, experiments, and logs from AI platforms to Braintrust"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = "MIT"
 authors = [{ name = "Braintrust" }]
 dependencies = [
+  "httpx>=0.28,<1",
   "opik>=2.2.11,<3",
   "pydantic-settings>=2.10,<3",
   "rich>=14.1,<15",
@@ -18,7 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
-opik-to-bt = "opik_to_bt.cli:app"
+to-braintrust = "to_braintrust.cli:app"
 
 [dependency-groups]
 dev = [
@@ -28,7 +29,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/opik_to_bt"]
+packages = ["src/to_braintrust"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

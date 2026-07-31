@@ -4,6 +4,6 @@
 .pytest_cache/
 __pycache__/
 *.py[cod]
-.opik-to-bt/
-.opik-migrate/
+.to-braintrust/
+.terraform/
 dist/

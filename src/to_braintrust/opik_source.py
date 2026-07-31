@@ -6,15 +6,15 @@ import json
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime
 from typing import Any
 
 from opik import Opik
 
-from opik_to_bt.config import OPIK_MAX_PAGE_SIZE, Settings
-from opik_to_bt.pipeline import Page
-from opik_to_bt.util import as_dict
+from to_braintrust.config import MAX_PAGE_SIZE, Settings
+from to_braintrust.models import Page
+from to_braintrust.util import as_dict
 
 RetryCallback = Callable[..., None]
 
@@ -114,7 +114,7 @@ class OpikSource:
         self,
         settings: Settings,
         *,
-        page_size: int = OPIK_MAX_PAGE_SIZE,
+        page_size: int = MAX_PAGE_SIZE,
         request_workers: int = 4,
         on_retry: RetryCallback | None = None,
     ) -> None:
@@ -181,9 +181,16 @@ class OpikSource:
             if not content:
                 return
             total = raw.get("total") or raw.get("total_count")
-            yield Page(page, content, int(total) if total is not None else None)
             seen += len(content)
-            if len(content) < self.page_size or (total is not None and seen >= int(total)):
+            has_more = len(content) >= self.page_size and (total is None or seen < int(total))
+            yield Page(
+                cursor=str(page),
+                next_cursor=str(page + 1) if has_more else None,
+                items=content,
+                number=page,
+                total=int(total) if total is not None else None,
+            )
+            if not has_more:
                 return
             page += 1
 
@@ -252,19 +259,14 @@ class OpikSource:
             truncate=False,
             start_page=start_page,
         ):
-            items = []
-            for dataset_item in page.items:
-                dataset_raw = as_dict(dataset_item)
-                dataset_data = dict(dataset_raw.get("data") or {})
-                dataset_data.setdefault("id", dataset_raw.get("id"))
-                for result in dataset_raw.get("experiment_items") or []:
-                    result_raw = as_dict(result)
-                    result_raw["dataset_item_id"] = result_raw.get(
-                        "dataset_item_id"
-                    ) or dataset_raw.get("id")
-                    result_raw["dataset_item_data"] = dataset_data
-                    items.append(result_raw)
-            yield Page(page.number, items)
+            yield Page(
+                cursor=page.cursor,
+                next_cursor=page.next_cursor,
+                items=_experiment_results(page.items),
+                number=page.number,
+                total=page.total,
+                source_count=page.count,
+            )
 
     async def experiment_items(
         self, experiment_id: str, dataset_id: str | None = None
@@ -330,6 +332,7 @@ class OpikSource:
         trace_ids: set[str],
         start: datetime | None,
         end: datetime | None,
+        start_page: int = 1,
     ) -> AsyncIterator[Page]:
         filters = trace_id_range_filter(trace_ids)
         # UUIDv7 is Opik's normal ID shape. For custom IDs, retain a bounded
@@ -339,6 +342,7 @@ class OpikSource:
             start=None if filters else start,
             end=None if filters else end,
             filters=filters,
+            start_page=start_page,
         ):
             yield page
 
@@ -358,3 +362,17 @@ class OpikSource:
                 end=end,
             )
         )
+
+
+def _experiment_results(dataset_items: Iterable[Any]) -> Iterable[dict[str, Any]]:
+    for dataset_item in dataset_items:
+        dataset_raw = as_dict(dataset_item)
+        dataset_data = dict(dataset_raw.get("data") or {})
+        dataset_data.setdefault("id", dataset_raw.get("id"))
+        for result in dataset_raw.get("experiment_items") or []:
+            result_raw = as_dict(result)
+            result_raw["dataset_item_id"] = result_raw.get("dataset_item_id") or dataset_raw.get(
+                "id"
+            )
+            result_raw["dataset_item_data"] = dataset_data
+            yield result_raw

@@ -2,7 +2,7 @@ from io import StringIO
 
 from rich.console import Console
 
-from opik_to_bt.progress import RichMigrationProgress
+from to_braintrust.progress import RichMigrationProgress
 
 
 def test_rich_progress_reports_pages_uploads_retries_and_completion() -> None:
@@ -19,6 +19,6 @@ def test_rich_progress_reports_pages_uploads_retries_and_completion() -> None:
         progress.complete(task, items=2000, partitions=2)
 
     rendered = output.getvalue()
-    assert "Opik request paused for 53s" in rendered
+    assert "Source request paused for 53s" in rendered
     assert "logs · traces and spans" in rendered
     assert "done: 2,000 events, 2 partition(s)" in rendered

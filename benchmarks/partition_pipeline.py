@@ -8,13 +8,13 @@ import resource
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from opik_to_bt.bt_sync_target import BtSyncTarget
-from opik_to_bt.checkpoint import Checkpoint
-from opik_to_bt.pipeline import Page, Partition, run_partitioned
-from opik_to_bt.tuning import RuntimeTuning
+from to_braintrust.checkpoint import Checkpoint
+from to_braintrust.pipeline import Page, Partition, run_partitioned
+from to_braintrust.tuning import RuntimeTuning
 
 MIB = 1024 * 1024
 
@@ -38,7 +38,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         for page_number in range(1, args.pages + 1):
             offset = (page_number - 1) * args.records_per_page
             yield Page(
-                page_number,
+                str(page_number),
+                str(page_number + 1) if page_number < args.pages else None,
                 [
                     {
                         "id": offset + index,
@@ -46,10 +47,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                     }
                     for index in range(args.records_per_page)
                 ],
+                page_number,
                 total_events,
             )
 
-    async def transform(items: list[dict[str, Any]]):
+    async def transform(items: Iterable[dict[str, Any]]):
         transformed = (
             {
                 "id": f"synthetic:{item['id']}",
@@ -58,33 +60,20 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             }
             for item in items
         )
-        # Main required a materialized transformed page; the experiment consumes
-        # the same mapping incrementally, matching the real migration adapters.
-        if "path" in Partition.__dataclass_fields__:
-            return transformed
-        return list(transformed)
+        return transformed
 
-    with tempfile.TemporaryDirectory(prefix="opik-to-bt-benchmark-") as directory:
+    with tempfile.TemporaryDirectory(prefix="to-braintrust-benchmark-") as directory:
         root = Path(directory)
         checkpoint = Checkpoint(root / "checkpoint.json")
-        upload_number = 0
 
         async def upload(partition: Partition) -> None:
-            nonlocal maximum_partition, total_written, upload_number
-            upload_number += 1
-            if hasattr(partition, "path"):
-                path = partition.path
-            else:
-                # Keep the benchmark runnable against main for before/after comparisons.
-                path = root / f"partition-{upload_number}.ndjson"
-                await asyncio.to_thread(BtSyncTarget._write_partition, path, partition.events)
+            nonlocal maximum_partition, total_written
+            path = partition.path
             written = path.stat().st_size
             maximum_partition = max(maximum_partition, written)
             total_written += written
             if args.upload_delay_ms:
                 await asyncio.sleep(args.upload_delay_ms / 1000)
-            if not hasattr(partition, "path"):
-                path.unlink()
 
         tuning = RuntimeTuning(
             page_size=args.records_per_page,

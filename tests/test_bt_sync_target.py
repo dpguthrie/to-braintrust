@@ -1,8 +1,10 @@
 import asyncio
 
-from opik_to_bt.bt_sync_target import BtSyncTarget
-from opik_to_bt.config import Settings
-from opik_to_bt.tuning import RuntimeTuning
+import pytest
+
+from to_braintrust.bt_sync_target import BtSyncTarget
+from to_braintrust.config import Settings
+from to_braintrust.tuning import RuntimeTuning
 
 
 def settings() -> Settings:
@@ -66,3 +68,44 @@ async def test_each_partition_gets_independent_bt_sync_state(tmp_path, monkeypat
     assert all(env["BRAINTRUST_API_KEY"] == "test-key" for env in environments)
     assert all(env is not None for env in environments)
     assert list(target.stage_dir.glob("*.ndjson")) == []
+
+
+async def test_cancelled_upload_stops_bt_process_and_keeps_staged_partition(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    class Process:
+        returncode = None
+        terminated = False
+
+        async def communicate(self):
+            raise asyncio.CancelledError
+
+        def terminate(self):
+            self.terminated = True
+
+        async def wait(self):
+            self.returncode = -15
+            return self.returncode
+
+    process = Process()
+
+    async def create_process(*args, **kwargs):
+        del args, kwargs
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+    target = BtSyncTarget(
+        tmp_path,
+        settings(),
+        RuntimeTuning.conservative(),
+    )
+    dataset = target._handle("dataset", "project", "dataset")
+    partition = tmp_path / "partition.ndjson"
+    partition.write_bytes(b'{"id":"one"}\n')
+
+    with pytest.raises(asyncio.CancelledError):
+        await target.insert_dataset(dataset, partition, partition_key="page:1")
+
+    assert process.terminated
+    assert len(list(target.stage_dir.glob("*.ndjson"))) == 1

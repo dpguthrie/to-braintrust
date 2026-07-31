@@ -38,29 +38,30 @@ class Checkpoint:
         self.data["targets"].setdefault(kind, {})[source_id] = target_id
         self.save()
 
-    def cursor(self, key: str) -> int:
-        return int(self.data["cursors"].get(key, 1))
+    def cursor(self, key: str) -> str | None:
+        value = self.data["cursors"].get(key)
+        return str(value) if value is not None else None
 
-    def set_cursor(self, key: str, next_page: int) -> None:
-        self.data["cursors"][key] = next_page
+    def set_cursor(self, key: str, next_cursor: str | None) -> None:
+        self.data["cursors"][key] = next_cursor
         self.data["offsets"][key] = 0
         self.save()
 
     def offset(self, key: str) -> int:
         return int(self.data["offsets"].get(key, 0))
 
-    def set_position(self, key: str, next_page: int, next_offset: int) -> None:
-        self.data["cursors"][key] = next_page
+    def set_position(self, key: str, next_cursor: str, next_offset: int) -> None:
+        self.data["cursors"][key] = next_cursor
         self.data["offsets"][key] = next_offset
         self.save()
 
     def bind_page_size(self, key: str, page_size: int) -> None:
         existing = self.data["page_sizes"].get(key)
-        if existing is not None and existing != page_size and self.cursor(key) > 1:
+        if existing is not None and existing != page_size and self.cursor(key) is not None:
             raise RuntimeError(
                 f"Cannot resume {key!r} with page size {page_size}; "
                 f"its checkpoint uses {existing}. Restore the original "
-                "OPIK_TO_BT_PAGE_SIZE or start with a fresh state directory."
+                "TO_BRAINTRUST_PAGE_SIZE or start with a fresh state directory."
             )
         self.data["page_sizes"][key] = page_size
         self.save()

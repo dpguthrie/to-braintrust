@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from opik_to_bt.checkpoint import Checkpoint
-from opik_to_bt.pipeline import Page, bounded_gather, run_partitioned
-from opik_to_bt.tuning import RuntimeTuning
+from to_braintrust.checkpoint import Checkpoint
+from to_braintrust.pipeline import Page, bounded_gather, run_partitioned
+from to_braintrust.tuning import RuntimeTuning
 
 
 def tuning(*, partition_bytes: int = 80, buffered: int = 1) -> RuntimeTuning:
@@ -21,11 +21,32 @@ def tuning(*, partition_bytes: int = 80, buffered: int = 1) -> RuntimeTuning:
 
 async def page_stream(start: int, end: int):
     for number in range(start, end):
-        yield Page(number, [{"id": number, "payload": "x" * 80}])
+        yield Page(
+            str(number),
+            str(number + 1) if number + 1 < end else None,
+            [{"id": number, "payload": "x" * 80}],
+            number,
+        )
 
 
 async def transform(items):
     return items
+
+
+def test_lazy_page_count_does_not_consume_events() -> None:
+    consumed = 0
+
+    def events():
+        nonlocal consumed
+        for index in range(3):
+            consumed += 1
+            yield {"id": index}
+
+    page = Page("cursor", None, events(), 1, source_count=3)
+
+    assert page.count == 3
+    assert consumed == 0
+    assert [event["id"] for event in page.items] == [0, 1, 2]
 
 
 def partition_events(partition) -> list[dict]:
@@ -70,7 +91,7 @@ async def test_partition_pipeline_is_bounded_and_checkpoints_pages(tmp_path) -> 
     assert events == 7
     assert partitions == 7
     assert len({partition.key for partition in uploads}) == 7
-    assert checkpoint.cursor("dataset:large") == 8
+    assert checkpoint.cursor("dataset:large") == "__end__"
     assert checkpoint.completed("dataset:large")
 
 
@@ -94,7 +115,7 @@ async def test_partition_pipeline_resumes_after_failed_upload(tmp_path) -> None:
             tuning=tuning(),
         )
 
-    assert checkpoint.cursor("logs:project:window") == 2
+    assert checkpoint.cursor("logs:project:window") == "2"
     assert not checkpoint.completed("logs:project:window")
 
     resumed_uploads = []
@@ -104,14 +125,14 @@ async def test_partition_pipeline_resumes_after_failed_upload(tmp_path) -> None:
 
     await run_partitioned(
         stream_key="logs:project:window",
-        pages=page_stream(checkpoint.cursor("logs:project:window"), 4),
+        pages=page_stream(int(checkpoint.cursor("logs:project:window")), 4),
         transform=transform,
         upload=upload,
         checkpoint=checkpoint,
         tuning=tuning(),
     )
     assert len(resumed_uploads) == 2
-    assert checkpoint.cursor("logs:project:window") == 4
+    assert checkpoint.cursor("logs:project:window") == "__end__"
     assert checkpoint.completed("logs:project:window")
 
 
@@ -122,7 +143,7 @@ async def test_large_source_page_is_split_at_partition_target(tmp_path) -> None:
     items = [{"id": index, "payload": "x" * 40} for index in range(8)]
 
     async def pages():
-        yield Page(1, items)
+        yield Page("1", None, items, 1)
 
     async def upload(partition):
         uploaded_sizes.append(partition.bytes)
@@ -150,7 +171,7 @@ async def test_mid_page_checkpoint_resumes_without_duplicates(tmp_path) -> None:
     attempts = 0
 
     async def pages():
-        yield Page(1, items)
+        yield Page("1", None, items, 1)
 
     async def fail_second(partition):
         nonlocal attempts
@@ -169,7 +190,7 @@ async def test_mid_page_checkpoint_resumes_without_duplicates(tmp_path) -> None:
             tuning=tuning(partition_bytes=120),
         )
 
-    assert checkpoint.cursor("dataset:mid-page") == 1
+    assert checkpoint.cursor("dataset:mid-page") == "1"
     assert checkpoint.offset("dataset:mid-page") > 0
 
     resumed = []
@@ -195,7 +216,7 @@ async def test_single_event_may_exceed_partition_target(tmp_path) -> None:
     uploaded_counts = []
 
     async def pages():
-        yield Page(1, [{"id": 1, "payload": "x" * 500}])
+        yield Page("1", None, [{"id": 1, "payload": "x" * 500}], 1)
 
     async def upload(partition):
         uploaded_sizes.append(partition.bytes)

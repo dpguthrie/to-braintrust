@@ -1,6 +1,6 @@
 import pytest
 
-from opik_to_bt.mapping import (
+from to_braintrust.mapping import (
     dataset_event,
     experiment_events,
     span_event,
@@ -51,6 +51,21 @@ def test_dataset_and_experiment_mapping() -> None:
         "estimated_cost": 0.004,
     }
     assert experiment["metadata"]["opik"]["feedback_scores"][1]["name"] == "rating"
+
+
+def test_experiment_mapping_emits_braintrust_timing_fields() -> None:
+    root = experiment_events(
+        {
+            "id": "result-1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "duration": 1250,
+            "dataset_item_data": {"question": "Why?"},
+            "output": "Because",
+        }
+    )[0]
+
+    assert root["created"] == "2026-01-01T00:00:00Z"
+    assert root["metrics"]["end"] - root["metrics"]["start"] == pytest.approx(1.25)
 
 
 def test_trace_mapping_preserves_parentage() -> None:

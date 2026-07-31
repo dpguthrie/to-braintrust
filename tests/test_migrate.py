@@ -1,232 +1,249 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 
-from opik_to_bt.checkpoint import Checkpoint
-from opik_to_bt.config import Resource
-from opik_to_bt.migrate import Migrator, Selection
-from opik_to_bt.pipeline import Page
-from opik_to_bt.tuning import RuntimeTuning
+from to_braintrust.checkpoint import Checkpoint
+from to_braintrust.migrate import Migrator, _stream_key
+from to_braintrust.models import (
+    Catalog,
+    CatalogItem,
+    Page,
+    ResourceKind,
+    Route,
+    Selection,
+    Window,
+)
+from to_braintrust.sources.base import SourceConnector
+from to_braintrust.tuning import RuntimeTuning
 
 
-def decode_events(path) -> list[dict]:
-    return [json.loads(line) for line in path.read_bytes().splitlines()]
+class FakeSource(SourceConnector):
+    id = "fake"
+    display_name = "Fake"
+    default_page_size = 100
+    maximum_page_size = 100
 
+    def __init__(self) -> None:
+        self.calls = []
 
-class FakeSource:
-    async def projects(self):
-        return [{"id": "p1", "name": "selected"}, {"id": "p2", "name": "ignored"}]
+    async def catalog(self, resources):
+        del resources
+        return Catalog(
+            (
+                CatalogItem(
+                    ResourceKind.LOGS,
+                    "project-1",
+                    "production",
+                    "project-1",
+                    "production",
+                ),
+                CatalogItem(
+                    ResourceKind.DATASET,
+                    "dataset-1",
+                    "golden",
+                    "project-1",
+                    "production",
+                ),
+                CatalogItem(
+                    ResourceKind.EXPERIMENT,
+                    "experiment-1",
+                    "candidate",
+                    "project-1",
+                    "production",
+                    created_at=datetime(2026, 2, 1, tzinfo=UTC),
+                ),
+            )
+        )
 
-    async def datasets(self, project_id):
-        return [{"id": "d1", "name": "dataset"}]
-
-    async def dataset_items(self, dataset_id):
-        return [{"id": "row", "data": {"input": {"hello": "world"}}}]
-
-    async def experiments(self, project_id):
-        return [
-            {
-                "id": "e1",
-                "name": "recent",
-                "created_at": "2026-02-01T00:00:00Z",
-                "dataset_id": "d1",
-            },
-            {"id": "e2", "name": "old", "created_at": "2025-01-01T00:00:00Z"},
-        ]
-
-    async def experiment_items(self, experiment_id):
-        return [
-            {
-                "id": "result",
-                "dataset_item_id": "row",
-                "assertion_results": [
-                    {
-                        "value": "Useful",
-                        "passed": True,
-                        "reason": "The answer is useful.",
-                    }
-                ],
-                "status": "passed",
-            }
-        ]
-
-    async def traces(self, project_name, *, start, end):
-        return []
+    async def pages(self, item, *, window, cursor):
+        self.calls.append((item.id, cursor, window.start, window.end))
+        yield Page(
+            cursor or "__start__",
+            None,
+            [{"id": f"{item.id}:event", "input": {"source": item.id}}],
+            1,
+            1,
+        )
 
 
 class FakeTarget:
     def __init__(self):
+        self.projects = []
         self.datasets = []
         self.experiments = []
+        self.logs = []
 
     async def check(self):
         return None
 
     async def create_project(self, name, description):
-        return "bt-project"
+        del description
+        self.projects.append(name)
+        return f"project:{name}"
 
     async def create_dataset(self, project_id, name, description):
-        return "bt-dataset"
+        del description
+        return f"dataset:{project_id}:{name}"
 
     async def create_experiment(self, project_id, name, description):
-        return "bt-experiment"
+        del description
+        return f"experiment:{project_id}:{name}"
 
-    async def insert_dataset(self, dataset_id, events, *, partition_key=None):
+    async def insert_dataset(self, target_id, path, *, partition_key=None):
         del partition_key
-        self.datasets.extend(decode_events(events))
+        self.datasets.append((target_id, _events(path)))
 
-    async def insert_experiment(self, experiment_id, events, *, partition_key=None):
+    async def insert_experiment(self, target_id, path, *, partition_key=None):
         del partition_key
-        self.experiments.extend(decode_events(events))
+        self.experiments.append((target_id, _events(path)))
+
+    async def insert_logs(self, target_id, path, *, partition_key=None):
+        del partition_key
+        self.logs.append((target_id, _events(path)))
 
 
-async def test_migrator_filters_and_checkpoints(tmp_path) -> None:
+def _events(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+async def test_migrator_routes_resources_and_resumes(tmp_path) -> None:
     source, target = FakeSource(), FakeTarget()
     checkpoint = Checkpoint(tmp_path / "checkpoint.json")
     selection = Selection(
-        resources={Resource.DATASETS, Resource.EXPERIMENTS},
-        projects={"selected"},
-        datasets=None,
-        experiments=None,
-        start=datetime(2026, 1, 1, tzinfo=UTC),
-        end=None,
+        resources=set(ResourceKind),
+        projects={"production"},
+        window=Window(start=datetime(2026, 1, 1, tzinfo=UTC)),
+        routes=(
+            Route(
+                kind=ResourceKind.DATASET,
+                source_name="golden",
+                destination_project="Evaluation",
+                destination_name="support-golden",
+            ),
+        ),
     )
-    migrator = Migrator(source, target, checkpoint)
-    await migrator.run(selection)
-    await migrator.run(selection)
-
-    assert len(target.datasets) == 1
-    assert len(target.experiments) == 3
-    assert target.experiments[0]["id"] == "opik:experiment-item:result"
-    assert target.experiments[1]["_object_delete"] is True
-    assert target.experiments[2]["scores"] == {"Test suite passed": 1.0}
-    assert target.experiments[2]["metadata"]["assertions"] == [
-        {
-            "text": "Useful",
-            "passed": True,
-            "reason": "The answer is useful.",
-        }
-    ]
-
-
-async def test_logs_use_independent_bulk_trace_and_span_pagination(
-    tmp_path,
-) -> None:
-    class LogSource:
-        def __init__(self):
-            self.calls = []
-
-        async def trace_pages(self, project_name, *, start, end, start_page):
-            self.calls.append(("traces", project_name, start, end, start_page))
-            yield Page(
-                1,
-                [
-                    {
-                        "id": "inside",
-                        "start_time": "2026-01-31T23:59:59Z",
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 2},
-                        "total_estimated_cost": 0.02,
-                    },
-                    {"id": "at-end", "start_time": "2026-02-01T00:00:00Z"},
-                ],
-                2,
-            )
-
-        async def span_pages_for_traces(
-            self,
-            project_name,
-            *,
-            trace_ids,
-            start,
-            end,
-        ):
-            self.calls.append(("spans", project_name, trace_ids, start, end))
-            yield Page(
-                1,
-                [
-                    {
-                        "id": "span-inside",
-                        "trace_id": "inside",
-                        "start_time": "2026-01-31T23:59:59Z",
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 2},
-                        "total_estimated_cost": 0.02,
-                    },
-                    {
-                        "id": "span-at-end",
-                        "trace_id": "at-end",
-                        "start_time": "2026-02-01T00:00:00Z",
-                    },
-                ],
-                2,
-            )
-
-    class LogTarget:
-        def __init__(self):
-            self.events = []
-
-        async def insert_logs(self, project_id, events, *, partition_key=None):
-            del project_id, partition_key
-            self.events.extend(decode_events(events))
-
-    source, target = LogSource(), LogTarget()
     migrator = Migrator(
         source,
         target,
-        Checkpoint(tmp_path / "checkpoint.json"),
+        checkpoint,
         RuntimeTuning.conservative(),
     )
-    selection = Selection(
-        resources={Resource.LOGS},
-        projects=None,
-        datasets=None,
-        experiments=None,
-        start=datetime(2026, 1, 1, tzinfo=UTC),
-        end=datetime(2026, 2, 1, tzinfo=UTC),
+
+    await migrator.run(selection)
+    await migrator.run(selection)
+
+    assert set(target.projects) == {"Evaluation", "production"}
+    assert len(target.datasets) == 1
+    assert target.datasets[0][0].endswith(":Evaluation:support-golden")
+    assert len(target.experiments) == 1
+    assert len(target.logs) == 1
+    assert len(source.calls) == 3
+    completed = checkpoint.data["completed"]
+    assert any(key.startswith("datasets:dataset-1:") for key in completed)
+    assert any(key.startswith("experiments:experiment-1:") for key in completed)
+
+
+async def test_resource_worker_limit_is_global_and_datasets_precede_experiments(
+    tmp_path,
+) -> None:
+    class ObservedTarget(FakeTarget):
+        def __init__(self):
+            super().__init__()
+            self.active = 0
+            self.maximum = 0
+            self.order = []
+
+        async def _observe(self, kind, target_id, path):
+            self.active += 1
+            self.maximum = max(self.maximum, self.active)
+            self.order.append(f"{kind}:start")
+            await asyncio.sleep(0.01)
+            self.order.append(f"{kind}:end")
+            self.active -= 1
+            getattr(self, kind).append((target_id, _events(path)))
+
+        async def insert_dataset(self, target_id, path, *, partition_key=None):
+            del partition_key
+            await self._observe("datasets", target_id, path)
+
+        async def insert_experiment(self, target_id, path, *, partition_key=None):
+            del partition_key
+            await self._observe("experiments", target_id, path)
+
+        async def insert_logs(self, target_id, path, *, partition_key=None):
+            del partition_key
+            await self._observe("logs", target_id, path)
+
+    target = ObservedTarget()
+    tuning = RuntimeTuning(
+        page_size=100,
+        partition_bytes=1024 * 1024,
+        resource_workers=1,
+        buffered_partitions=1,
+        upload_processes=1,
+        bt_workers=1,
     )
+    await Migrator(
+        FakeSource(),
+        target,
+        Checkpoint(tmp_path / "checkpoint.json"),
+        tuning,
+    ).run(Selection(resources=set(ResourceKind)))
 
-    await migrator._logs("project", "source-project", "target-project", selection)
-
-    assert {event["id"] for event in target.events} == {
-        "opik:trace:inside",
-        "opik:span:span-inside",
-    }
-    root = next(event for event in target.events if event["is_root"])
-    span = next(event for event in target.events if not event["is_root"])
-    assert "prompt_tokens" not in root["metrics"]
-    assert "estimated_cost" not in root["metrics"]
-    assert root["metadata"]["opik"]["aggregate_usage"]["prompt_tokens"] == 10
-    assert span["metrics"]["prompt_tokens"] == 10
-    assert span["metrics"]["completion_tokens"] == 2
-    assert span["metrics"]["tokens"] == 12
-    assert span["metrics"]["estimated_cost"] == 0.02
-    assert source.calls == [
-        ("traces", "project", selection.start, selection.end, 1),
-        ("spans", "project", {"inside"}, selection.start, selection.end),
-    ]
-    assert migrator.checkpoint.completed(f"logs:source-project:{selection.start}:{selection.end}")
+    assert target.maximum == 1
+    assert target.order.index("datasets:end") < target.order.index("experiments:start")
 
 
 async def test_implicit_end_reuses_checkpoint_snapshot(tmp_path) -> None:
-    class EmptySource:
-        async def projects(self):
-            return []
-
+    source, target = FakeSource(), FakeTarget()
     checkpoint = Checkpoint(tmp_path / "checkpoint.json")
     checkpoint.set_value("implicit_end", "2026-03-01T12:00:00Z")
     selection = Selection(
-        resources={Resource.LOGS},
-        projects=None,
-        datasets=None,
-        experiments=None,
-        start=None,
-        end=None,
-        dry_run=True,
+        resources={ResourceKind.LOGS},
+        window=Window(),
     )
 
     await Migrator(
-        EmptySource(),
-        object(),
+        source,
+        target,
         checkpoint,
         RuntimeTuning.conservative(),
     ).run(selection)
 
-    assert selection.end == datetime(2026, 3, 1, 12, tzinfo=UTC)
+    assert selection.window.end == datetime(2026, 3, 1, 12, tzinfo=UTC)
+    assert source.calls[0][3] == selection.window.end
+
+
+def test_global_resources_are_not_removed_by_project_filter() -> None:
+    selection = Selection(
+        resources={ResourceKind.DATASET},
+        projects={"production"},
+    )
+    global_dataset = CatalogItem(ResourceKind.DATASET, "d1", "global")
+
+    assert selection.selected(global_dataset)
+
+
+def test_checkpoint_scope_changes_with_route_and_log_filters() -> None:
+    item = CatalogItem(ResourceKind.LOGS, "p1", "production")
+    base = Selection(
+        resources={ResourceKind.LOGS},
+        window=Window(tags=("production",)),
+    )
+    filtered = Selection(
+        resources={ResourceKind.LOGS},
+        window=Window(tags=("production",), has_error=True),
+    )
+
+    assert _stream_key(item, "A", "production", base) != _stream_key(
+        item,
+        "B",
+        "production",
+        base,
+    )
+    assert _stream_key(item, "A", "production", base) != _stream_key(
+        item,
+        "A",
+        "production",
+        filtered,
+    )

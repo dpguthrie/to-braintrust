@@ -51,19 +51,21 @@ class FakeSource(SourceConnector):
                     "project-1",
                     "production",
                     created_at=datetime(2026, 2, 1, tzinfo=UTC),
+                    context={"dataset_id": "dataset-1"},
+                    tags=("baseline",),
                 ),
             )
         )
 
     async def pages(self, item, *, window, cursor):
         self.calls.append((item.id, cursor, window.start, window.end))
-        yield Page(
-            cursor or "__start__",
-            None,
-            [{"id": f"{item.id}:event", "input": {"source": item.id}}],
-            1,
-            1,
-        )
+        event = {"id": f"{item.id}:event", "input": {"source": item.id}}
+        if item.kind is ResourceKind.EXPERIMENT:
+            event["origin"] = {
+                "object_type": "dataset",
+                "id": "fake:dataset-item:row",
+            }
+        yield Page(cursor or "__start__", None, [event], 1, 1)
 
 
 class FakeTarget:
@@ -72,9 +74,16 @@ class FakeTarget:
         self.datasets = []
         self.experiments = []
         self.logs = []
+        self.tagged = []
 
     async def check(self):
         return None
+
+    async def apply_tags(self, target_id, tags):
+        self.tagged.append((target_id, tags))
+
+    async def resolve_object_id(self, handle):
+        return f"bt-uuid:{handle}" if handle.startswith("dataset:") else None
 
     async def create_project(self, name, description):
         del description
@@ -138,9 +147,39 @@ async def test_migrator_routes_resources_and_resumes(tmp_path) -> None:
     assert len(target.experiments) == 1
     assert len(target.logs) == 1
     assert len(source.calls) == 3
+    # Object tags live outside the row stream, so the second run reapplies them
+    # even though its rows are already checkpointed. Untagged resources and logs
+    # never reach the target.
+    assert target.tagged == [
+        ("experiment:project:production:candidate", ["baseline"]),
+        ("experiment:project:production:candidate", ["baseline"]),
+    ]
+    # The engine completes the connector's partial origin with the Braintrust ID
+    # of the dataset the rows actually landed in.
+    assert target.experiments[0][1][0]["origin"] == {
+        "object_type": "dataset",
+        "id": "fake:dataset-item:row",
+        "object_id": "bt-uuid:dataset:project:Evaluation:support-golden",
+    }
     completed = checkpoint.data["completed"]
     assert any(key.startswith("datasets:dataset-1:") for key in completed)
     assert any(key.startswith("experiments:experiment-1:") for key in completed)
+
+
+async def test_experiment_origin_is_dropped_when_its_dataset_is_not_migrated(tmp_path) -> None:
+    source, target = FakeSource(), FakeTarget()
+
+    await Migrator(
+        source,
+        target,
+        Checkpoint(tmp_path / "checkpoint.json"),
+        RuntimeTuning.conservative(),
+    ).run(Selection(resources={ResourceKind.EXPERIMENT}))
+
+    # A reference whose object cannot be resolved would point at nothing, so the
+    # row ships without one rather than with a dangling origin.
+    assert len(target.experiments) == 1
+    assert "origin" not in target.experiments[0][1][0]
 
 
 async def test_resource_worker_limit_is_global_and_datasets_precede_experiments(

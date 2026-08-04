@@ -15,6 +15,7 @@ from to_braintrust.models import (
     Window,
 )
 from to_braintrust.opik_source import OpikSource
+from to_braintrust.source_mapping import tag_list
 from to_braintrust.sources.base import SourceConnector, registry
 from to_braintrust.util import as_dict
 
@@ -86,6 +87,9 @@ class OpikConnector(SourceConnector):
                             raw.get("description"),
                             parse_datetime(raw.get("created_at")),
                             {"dataset_id": raw.get("dataset_id")},
+                            # Opik tags datasets' experiments but not datasets
+                            # themselves, so only experiments contribute here.
+                            tuple(tag_list(raw.get("tags")) or ()),
                         )
                     )
         return Catalog(tuple(items))

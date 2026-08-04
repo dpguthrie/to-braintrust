@@ -1,6 +1,30 @@
 import httpx
 
-from to_braintrust.sources.http import HttpSource, _rate_limit_reset, _retry_delay
+from to_braintrust.sources.http import (
+    HttpSource,
+    SlidingWindowRateLimiter,
+    _problem_detail,
+    _rate_limit_reset,
+    _retry_delay,
+)
+
+
+async def test_sliding_window_rate_limiter_paces_requests() -> None:
+    now = 0.0
+    sleeps = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    limiter = SlidingWindowRateLimiter(10, 10, clock=lambda: now, sleep=sleep)
+
+    for _ in range(11):
+        await limiter.acquire()
+
+    assert sleeps == [10.05]
+    assert len(limiter.timestamps) == 1
 
 
 async def test_http_source_retries_with_shared_cooldown(monkeypatch) -> None:
@@ -61,6 +85,24 @@ def test_retry_delay_supports_rate_limit_reset_headers(monkeypatch) -> None:
     assert _retry_delay(httpx.Headers({"x-rate-limit-reset": "7"})) == 7
     assert _retry_delay(httpx.Headers({"ratelimit-reset": "1700000012000"})) == 12
     assert _rate_limit_reset("not-a-number") is None
+
+
+def test_problem_detail_uses_safe_structured_error_fields() -> None:
+    request = httpx.Request("GET", "https://example.com/v2/spaces")
+    response = httpx.Response(
+        400,
+        request=request,
+        headers={"content-type": "application/problem+json"},
+        json={
+            "title": "Invalid request parameters",
+            "detail": "limit must be less than or equal to 100",
+            "debug": "must not be exposed",
+        },
+    )
+
+    assert _problem_detail(response) == (
+        "Invalid request parameters: limit must be less than or equal to 100"
+    )
 
 
 def test_retry_after_takes_precedence_over_reset_header() -> None:

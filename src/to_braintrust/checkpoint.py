@@ -14,6 +14,7 @@ class Checkpoint:
             "cursors": {},
             "offsets": {},
             "page_sizes": {},
+            "extractions": {},
             "values": {},
         }
         if resume and path.exists():
@@ -21,6 +22,7 @@ class Checkpoint:
             self.data.setdefault("cursors", {})
             self.data.setdefault("offsets", {})
             self.data.setdefault("page_sizes", {})
+            self.data.setdefault("extractions", {})
             self.data.setdefault("values", {})
 
     def completed(self, key: str) -> bool:
@@ -64,6 +66,21 @@ class Checkpoint:
                 "TO_BRAINTRUST_PAGE_SIZE or start with a fresh state directory."
             )
         self.data["page_sizes"][key] = page_size
+        self.save()
+
+    def bind_extraction(self, key: str, fingerprint: str) -> None:
+        existing = self.data["extractions"].get(key)
+        if existing is None and self.cursor(key) is not None:
+            # Checkpoints written before extraction fingerprints existed always
+            # used the API transport.
+            existing = "api:v1"
+        if existing is not None and existing != fingerprint and self.cursor(key) is not None:
+            raise RuntimeError(
+                f"Cannot resume {key!r} with extraction {fingerprint!r}; "
+                f"its checkpoint uses {existing!r}. Restore the original "
+                "--extract mode or start with a fresh state directory."
+            )
+        self.data["extractions"][key] = fingerprint
         self.save()
 
     def value(self, key: str) -> Any:

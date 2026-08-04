@@ -375,4 +375,7 @@ def _experiment_results(dataset_items: Iterable[Any]) -> Iterable[dict[str, Any]
                 "id"
             )
             result_raw["dataset_item_data"] = dataset_data
+            # Kept out of `dataset_item_data` because everything in there that is
+            # not a reserved key becomes part of the Braintrust input.
+            result_raw["dataset_item_tags"] = dataset_raw.get("tags")
             yield result_raw

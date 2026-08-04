@@ -1,6 +1,8 @@
 source = "langfuse"
 
 [selection]
+# auto selects the fastest complete route per resource; api and bulk force one.
+extract = "auto"
 resources = ["datasets", "experiments", "logs"]
 projects = ["Support Agent"]
 datasets = ["support-golden", "safety"]

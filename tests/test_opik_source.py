@@ -47,6 +47,7 @@ def test_experiment_result_flattening_is_lazy() -> None:
         yield {
             "id": "dataset-item-1",
             "data": {"question": "Why?"},
+            "tags": ["golden"],
             "experiment_items": [{"id": "result-1"}],
         }
 
@@ -60,6 +61,9 @@ def test_experiment_result_flattening_is_lazy() -> None:
             "id": "dataset-item-1",
             "question": "Why?",
         },
+        # Kept beside the data rather than inside it, so tags never leak into
+        # the Braintrust input.
+        "dataset_item_tags": ["golden"],
     }
     assert consumed == 1
 
@@ -171,6 +175,32 @@ async def test_connector_does_not_send_start_sentinel_as_page_number() -> None:
         )
     ] == []
     assert requested == [("dataset-1", 1)]
+
+
+async def test_connector_catalog_carries_experiment_object_tags() -> None:
+    connector = object.__new__(OpikConnector)
+
+    class Source:
+        async def projects(self):
+            return [{"id": "p1", "name": "production"}]
+
+        async def datasets(self, project_id):
+            del project_id
+            # Opik has no tag list on datasets, only on their experiments.
+            return [{"id": "d1", "name": "golden"}]
+
+        async def experiments(self, project_id):
+            del project_id
+            return [
+                {"id": "e1", "name": "candidate", "tags": ["staging", "  ", "staging"]},
+                {"id": "e2", "name": "untagged"},
+            ]
+
+    connector.source = Source()
+    catalog = await connector.catalog({ResourceKind.DATASET, ResourceKind.EXPERIMENT})
+    tags = {item.name: item.tags for item in catalog.items}
+
+    assert tags == {"golden": (), "candidate": ("staging",), "untagged": ()}
 
 
 async def test_connector_filters_experiment_rows_by_date_window() -> None:

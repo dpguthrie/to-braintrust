@@ -15,6 +15,19 @@ class ResourceKind(StrEnum):
     LOGS = "logs"
 
 
+class ExtractionMode(StrEnum):
+    AUTO = "auto"
+    API = "api"
+    BULK = "bulk"
+
+
+@dataclass(frozen=True)
+class ExtractionPlan:
+    transport: str
+    description: str
+    fingerprint: str
+
+
 @dataclass(frozen=True)
 class CatalogItem:
     """A source resource that can be migrated independently."""
@@ -27,6 +40,13 @@ class CatalogItem:
     description: str | None = None
     created_at: datetime | None = None
     context: dict[str, Any] = field(default_factory=dict)
+    tags: tuple[str, ...] = ()
+    """Tags carried by the source object itself rather than by any of its rows.
+
+    These have no event to ride along with, so the engine applies them to the
+    destination object once it exists. Kinds whose Braintrust counterpart has no
+    tag list, such as logs, are ignored.
+    """
 
     @property
     def checkpoint_key(self) -> str:
@@ -101,6 +121,7 @@ class Selection:
     window: Window = field(default_factory=Window)
     routes: tuple[Route, ...] = ()
     default_destination_project: str | None = None
+    extraction_mode: ExtractionMode = ExtractionMode.AUTO
     dry_run: bool = False
 
     def selected(self, item: CatalogItem) -> bool:

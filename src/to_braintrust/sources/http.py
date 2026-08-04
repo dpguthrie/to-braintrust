@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -10,6 +11,37 @@ from typing import Any
 import httpx
 
 RetryCallback = Callable[..., Awaitable[None] | None]
+
+
+class SlidingWindowRateLimiter:
+    """Coordinate a fixed number of requests across a rolling time window."""
+
+    def __init__(
+        self,
+        limit: int,
+        period_seconds: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.limit = limit
+        self.period_seconds = period_seconds
+        self.clock = clock
+        self.sleep = sleep
+        self.timestamps: deque[float] = deque()
+        self.lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        while True:
+            async with self.lock:
+                now = self.clock()
+                while self.timestamps and now - self.timestamps[0] >= self.period_seconds:
+                    self.timestamps.popleft()
+                if len(self.timestamps) < self.limit:
+                    self.timestamps.append(now)
+                    return
+                delay = self.timestamps[0] + self.period_seconds - now + 0.05
+            await self.sleep(delay)
 
 
 class HttpSource:
@@ -55,7 +87,7 @@ class HttpSource:
                 if response.status_code < 400:
                     return response.json()
                 if response.status_code not in {408, 409, 425, 429, 500, 502, 503, 504}:
-                    response.raise_for_status()
+                    _raise_for_status(response)
                 reason = f"HTTP {response.status_code}"
                 retry_after = _retry_delay(response.headers)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
@@ -110,6 +142,41 @@ def _retry_delay(headers: httpx.Headers) -> float | None:
         if delay := _rate_limit_reset(headers.get(name)):
             return delay
     return None
+
+
+def _raise_for_status(response: httpx.Response) -> None:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail = _problem_detail(response)
+        message = str(exc)
+        if detail:
+            message = f"{message}: {detail}"
+        raise httpx.HTTPStatusError(
+            message,
+            request=exc.request,
+            response=exc.response,
+        ) from exc
+
+
+def _problem_detail(response: httpx.Response) -> str | None:
+    content_type = response.headers.get("content-type", "").lower()
+    if "json" not in content_type:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    parts = []
+    for key in ("title", "detail", "message", "error"):
+        value = body.get(key)
+        if isinstance(value, str) and value and value not in parts:
+            parts.append(value)
+    if not parts:
+        return None
+    return ": ".join(parts)[:1000]
 
 
 def _rate_limit_reset(value: str | None) -> float | None:

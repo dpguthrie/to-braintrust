@@ -1,25 +1,35 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import json
 import math
+import shutil
 from collections.abc import AsyncIterator, Iterable
+from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from to_braintrust.config import Settings, parse_datetime
+from to_braintrust.exports import parquet_dataset_pages
 from to_braintrust.models import (
     START_CURSOR,
     Catalog,
     CatalogItem,
+    ExtractionMode,
+    ExtractionPlan,
     Page,
     ResourceKind,
     Window,
 )
 from to_braintrust.source_mapping import (
     dataset_event,
+    dataset_origin,
     experiment_event,
     score_span_events,
     span_event,
@@ -28,8 +38,24 @@ from to_braintrust.sources.base import SourceConnector, registry
 from to_braintrust.sources.http import HttpSource
 from to_braintrust.util import compact, isoformat
 
-EARLIEST_EXPERIMENT_TIME = "1970-01-01T00:00:00Z"
+# Not the Unix epoch: Langfuse fails to bind a zero millisecond value to its
+# ClickHouse DateTime64(3) parameter and answers 500, which would take out
+# experiment discovery entirely. One day later is equally far before any real
+# data and binds cleanly.
+EARLIEST_EXPERIMENT_TIME = "1970-01-02T00:00:00Z"
 EXPERIMENT_PAGE_SIZE = 100
+LANGFUSE_BLOB_FINGERPRINT = "langfuse-blob-manifests:v1"
+LANGFUSE_REQUIRED_EXPORT_GROUPS = {
+    "core",
+    "basic",
+    "time",
+    "io",
+    "metadata",
+    "model",
+    "usage",
+    "metrics",
+    "trace_context",
+}
 
 
 @registry.register
@@ -48,7 +74,6 @@ class LangfuseConnector(SourceConnector):
         on_retry: Any = None,
         state_dir: Path | None = None,
     ) -> None:
-        del state_dir
         if not settings.langfuse_public_key or not settings.langfuse_secret_key:
             raise ValueError("Langfuse requires LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY")
         token = base64.b64encode(
@@ -63,8 +88,78 @@ class LangfuseConnector(SourceConnector):
             on_retry=on_retry,
         )
         self.page_size = min(page_size, self.maximum_page_size)
+        self.state_dir = state_dir or Path(".to-braintrust/langfuse")
+        self.blob_export_uri = settings.langfuse_blob_export_uri
         self.project_id: str | None = None
         self.project_name: str | None = None
+
+    async def prepare_extraction(
+        self,
+        items: list[CatalogItem],
+        mode: ExtractionMode,
+    ) -> dict[str, ExtractionPlan]:
+        unsupported = [item for item in items if item.kind is not ResourceKind.LOGS]
+        if mode is ExtractionMode.BULK and unsupported:
+            kinds = ", ".join(sorted({item.kind.value for item in unsupported}))
+            raise RuntimeError(
+                "Langfuse blob export does not contain complete dataset or experiment "
+                f"records; use --extract api when migrating {kinds}."
+            )
+
+        integration = None
+        if mode is not ExtractionMode.API and any(item.kind is ResourceKind.LOGS for item in items):
+            try:
+                integration = await self._blob_integration()
+                if integration and not await asyncio.to_thread(
+                    _can_read_blob_integration, integration
+                ):
+                    integration = None
+            except Exception:
+                if mode is ExtractionMode.BULK:
+                    raise
+                integration = None
+        if mode is ExtractionMode.BULK and integration is None:
+            raise RuntimeError(
+                "Langfuse bulk extraction requires an enabled Parquet enriched-observation "
+                "export and local list/read access to its blob prefix."
+            )
+
+        self.blob_integration = integration
+        plans = {}
+        for item in items:
+            use_blob = item.kind is ResourceKind.LOGS and integration is not None
+            plans[item.checkpoint_key] = (
+                ExtractionPlan(
+                    "blob",
+                    "blob manifests + API gap fill",
+                    LANGFUSE_BLOB_FINGERPRINT,
+                )
+                if use_blob
+                else ExtractionPlan("api", "REST API", "api:v1")
+            )
+        self.extraction_plans = plans
+        return plans
+
+    async def _blob_integration(self) -> dict[str, Any] | None:
+        if self.blob_export_uri:
+            return {
+                "projectId": self.project_id,
+                "rootUri": self.blob_export_uri,
+                "enabled": True,
+                "fileType": "PARQUET",
+                "exportSource": "OBSERVATIONS_V2",
+                "exportFieldGroups": sorted(LANGFUSE_REQUIRED_EXPORT_GROUPS),
+                "createdAt": "2026-04-01T00:00:00Z",
+            }
+        response = await self.http.request("GET", "/api/public/integrations/blob-storage")
+        integrations = _items(response, "data", "integrations")
+        candidates = [
+            integration
+            for integration in integrations
+            if str(integration.get("projectId")) == str(self.project_id)
+            and _supported_blob_integration(integration)
+        ]
+        return candidates[0] if len(candidates) == 1 else None
 
     async def close(self) -> None:
         await self.http.close()
@@ -185,6 +280,10 @@ class LangfuseConnector(SourceConnector):
                 )
             return
 
+        if self.extraction_plan(item).transport == "blob":
+            async for page in self._blob_log_pages(item, cursor=cursor, window=window):
+                yield page
+            return
         async for page in self._log_pages(cursor=cursor, window=window):
             yield page
 
@@ -240,6 +339,146 @@ class LangfuseConnector(SourceConnector):
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
                 raise
+
+    async def _blob_log_pages(
+        self,
+        item: CatalogItem,
+        *,
+        cursor: str | None,
+        window: Window,
+    ) -> AsyncIterator[Page]:
+        integration = getattr(self, "blob_integration", None)
+        if not integration:
+            raise RuntimeError("Langfuse blob integration was not prepared")
+        if window.raw_filter:
+            async for page in self._log_pages(cursor=cursor, window=window):
+                yield page
+            return
+
+        export_dir = self._blob_export_dir(item, window)
+        bundle = await asyncio.to_thread(
+            _prepare_blob_bundle,
+            integration,
+            item.id,
+            window,
+            export_dir,
+        )
+        coverage_start = bundle.get("coverage_start")
+        coverage_end = bundle.get("coverage_end")
+        observations = bundle.get("observations") or []
+        scores = bundle.get("scores") or []
+        phases: list[tuple[str, Any]] = []
+        if coverage_start is None or coverage_end is None:
+            phases.append(("api", window))
+        else:
+            if window.start is None or window.start < coverage_start:
+                phases.append(
+                    (
+                        "head",
+                        Window(
+                            window.start,
+                            coverage_start,
+                            window.tags,
+                            window.has_error,
+                        ),
+                    )
+                )
+            if observations:
+                phases.append(("observations", observations))
+            if scores:
+                phases.append(("scores", scores))
+            if window.end is None or coverage_end < window.end:
+                phases.append(
+                    (
+                        "tail",
+                        Window(
+                            coverage_end,
+                            window.end,
+                            window.tags,
+                            window.has_error,
+                        ),
+                    )
+                )
+
+        phase_name, nested_cursor = _decode_blob_cursor(cursor)
+        start_index = next(
+            (index for index, (name, _) in enumerate(phases) if name == phase_name),
+            0,
+        )
+        page_number = 1
+        legacy_milliseconds = _legacy_blob_milliseconds(integration)
+        for index in range(start_index, len(phases)):
+            name, payload = phases[index]
+            current_cursor = nested_cursor if index == start_index else None
+            next_phase = phases[index + 1][0] if index + 1 < len(phases) else None
+            if name in {"api", "head", "tail"}:
+                pages = self._log_pages(cursor=current_cursor, window=payload)
+            else:
+                parquet = parquet_dataset_pages(
+                    payload,
+                    cursor=current_cursor,
+                    page_size=self.page_size,
+                )
+                if name == "observations":
+                    pages = (
+                        _map_page(
+                            page,
+                            _observation_page_events(
+                                (
+                                    _normalize_blob_observation(row, legacy_milliseconds)
+                                    for row in page.items
+                                ),
+                                window,
+                            ),
+                        )
+                        async for page in parquet
+                    )
+                else:
+                    pages = (
+                        _map_page(
+                            page,
+                            (
+                                event
+                                for row in page.items
+                                if (event := _blob_score_event(row, window)) is not None
+                            ),
+                        )
+                        async for page in parquet
+                    )
+            async for page in pages:
+                next_cursor = (
+                    _encode_blob_cursor(name, page.next_cursor)
+                    if page.next_cursor
+                    else _encode_blob_cursor(next_phase, None)
+                    if next_phase
+                    else None
+                )
+                yield Page(
+                    _encode_blob_cursor(name, page.cursor),
+                    next_cursor,
+                    page.items,
+                    page_number,
+                    page.total,
+                    source_count=page.count,
+                )
+                page_number += 1
+            nested_cursor = None
+
+    def _blob_export_dir(self, item: CatalogItem, window: Window) -> Path:
+        identity = json.dumps(
+            {
+                "project": item.id,
+                "start": isoformat(window.start),
+                "end": isoformat(window.end),
+                "tags": window.tags,
+                "has_error": window.has_error,
+                "schema": LANGFUSE_BLOB_FINGERPRINT,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        digest = hashlib.sha256(identity).hexdigest()[:20]
+        return self.state_dir / "exports" / f"logs-{digest}"
 
     async def _observation_pages(
         self,
@@ -408,6 +647,9 @@ def _experiment(raw: dict[str, Any]) -> list[dict[str, Any]]:
         },
         start=raw.get("startTime"),
         end=raw.get("endTime"),
+        # `experimentItemId` is the dataset item, not the experiment item's own
+        # row; `id` is the observation id.
+        origin=dataset_origin("langfuse", raw.get("experimentItemId")),
         error=raw.get("error")
         or (
             raw.get("statusMessage") or "Langfuse experiment item level ERROR"
@@ -476,7 +718,6 @@ def _observation(raw: dict[str, Any], trace_id: str) -> dict[str, Any]:
             "version": raw.get("version"),
             "user_id": raw.get("userId"),
             "session_id": raw.get("sessionId"),
-            "tags": raw.get("tags"),
             "release": raw.get("release"),
             "prompt_id": raw.get("promptId"),
             "prompt_name": raw.get("promptName"),
@@ -535,8 +776,11 @@ def _observation_page_events(
                 trace_id=trace_id,
                 span_id=trace_id,
                 name=str(raw.get("traceName") or "Langfuse trace"),
+                # Langfuse tags belong to the trace and are only denormalized
+                # onto observations, so they land once on the root rather than
+                # being repeated on every span in the trace.
+                tags=raw.get("tags"),
                 metadata={
-                    "tags": raw.get("tags"),
                     "release": raw.get("release"),
                     "user_id": raw.get("userId"),
                     "session_id": raw.get("sessionId"),
@@ -547,6 +791,12 @@ def _observation_page_events(
 
 
 def _selected_observation(raw: dict[str, Any], window: Window) -> bool:
+    started = parse_datetime(raw.get("startTime") or raw.get("start_time"))
+    if started is not None and (
+        (window.start is not None and started < window.start)
+        or (window.end is not None and started >= window.end)
+    ):
+        return False
     has_error = str(raw.get("level", "")).upper() == "ERROR"
     if window.has_error is not None and has_error is not window.has_error:
         return False
@@ -562,6 +812,249 @@ def _phase_cursor(cursor: str | None) -> tuple[str, str | None]:
         return "observations", None
     phase, _, value = cursor.partition(":")
     return phase, None if value == "__start__" else value
+
+
+def _encode_blob_cursor(phase: str | None, cursor: str | None) -> str:
+    return f"lfb1:{phase}:{cursor or START_CURSOR}"
+
+
+def _decode_blob_cursor(cursor: str | None) -> tuple[str, str | None]:
+    if cursor in {None, START_CURSOR}:
+        return "", None
+    try:
+        prefix, phase, nested = str(cursor).split(":", 2)
+        if prefix != "lfb1" or not phase:
+            raise ValueError
+        return phase, None if nested == START_CURSOR else nested
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid Langfuse blob cursor: {cursor!r}") from exc
+
+
+def _supported_blob_integration(integration: dict[str, Any]) -> bool:
+    groups = set(integration.get("exportFieldGroups") or [])
+    return (
+        integration.get("enabled") is True
+        and str(integration.get("fileType") or "").upper() == "PARQUET"
+        and str(integration.get("exportSource") or "").upper()
+        in {"OBSERVATIONS_V2", "LEGACY_TRACES_AND_ENRICHED_OBSERVATIONS"}
+        and (not groups or groups >= LANGFUSE_REQUIRED_EXPORT_GROUPS)
+    )
+
+
+def _can_read_blob_integration(integration: dict[str, Any]) -> bool:
+    try:
+        filesystem, root, _ = _blob_filesystem(integration)
+        fs = import_module("pyarrow.fs")
+        project_id = str(integration["projectId"])
+        manifest_root = f"{root.rstrip('/')}/{project_id}/manifests"
+        filesystem.get_file_info(fs.FileSelector(manifest_root, recursive=False))
+        return True
+    except Exception:
+        return False
+
+
+def _prepare_blob_bundle(
+    integration: dict[str, Any],
+    project_id: str,
+    window: Window,
+    local_dir: Path,
+) -> dict[str, Any]:
+    filesystem, root, anchor = _blob_filesystem(integration)
+    fs = import_module("pyarrow.fs")
+    manifest_root = f"{root.rstrip('/')}/{project_id}/manifests"
+    manifest_infos = filesystem.get_file_info(fs.FileSelector(manifest_root, recursive=False))
+    manifests = []
+    for info in manifest_infos:
+        if info.type != fs.FileType.File or not info.path.endswith(".json"):
+            continue
+        with filesystem.open_input_file(info.path) as source:
+            manifest = json.loads(source.read().decode())
+        minimum, maximum = _manifest_window(manifest)
+        if minimum is None or maximum is None or not _windows_overlap(minimum, maximum, window):
+            continue
+        manifests.append((minimum, maximum, manifest))
+
+    if not manifests:
+        return {"observations": [], "scores": []}
+    local_dir.mkdir(parents=True, exist_ok=True)
+    table_paths: dict[str, list[Path]] = {"observations": [], "scores": []}
+    seen_keys = set()
+    for _, _, manifest in sorted(manifests, key=lambda item: item[0]):
+        for file in manifest.get("files") or []:
+            table = str(file.get("table") or "").lower()
+            if table not in {"observations_v2", "scores"}:
+                continue
+            if str(file.get("format") or "parquet").lower() != "parquet":
+                continue
+            key = str(file.get("key") or "")
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            remote_path = _resolve_blob_key(key, root, anchor)
+            digest = hashlib.sha256(key.encode()).hexdigest()[:24]
+            local_path = local_dir / f"{table}-{digest}.parquet"
+            if not local_path.exists():
+                partial = local_path.with_suffix(".partial")
+                partial.unlink(missing_ok=True)
+                with (
+                    filesystem.open_input_file(remote_path) as source,
+                    partial.open("wb") as output,
+                ):
+                    shutil.copyfileobj(source, output, length=8 * 1024 * 1024)
+                partial.replace(local_path)
+            bucket = "observations" if table == "observations_v2" else "scores"
+            table_paths[bucket].append(local_path)
+    return {
+        **table_paths,
+        "coverage_start": min(item[0] for item in manifests),
+        "coverage_end": max(item[1] for item in manifests),
+    }
+
+
+def _blob_filesystem(integration: dict[str, Any]) -> tuple[Any, str, str]:
+    fs = import_module("pyarrow.fs")
+    root_uri = integration.get("rootUri")
+    if root_uri:
+        filesystem, root = fs.FileSystem.from_uri(str(root_uri))
+        parsed = urlparse(str(root_uri))
+        return filesystem, root.rstrip("/"), parsed.netloc
+
+    kind = str(integration.get("type") or "").upper()
+    if kind not in {"S3", "S3_COMPATIBLE"}:
+        raise RuntimeError(
+            "Automatic Langfuse blob reads currently support S3-compatible exports; "
+            "set LANGFUSE_BLOB_EXPORT_URI for another locally accessible filesystem."
+        )
+    bucket = str(integration.get("bucketName") or "")
+    prefix = str(integration.get("prefix") or "").strip("/")
+    if not bucket:
+        raise RuntimeError("Langfuse blob integration has no bucketName")
+    options: dict[str, Any] = {"region": integration.get("region") or None}
+    endpoint = integration.get("endpoint")
+    if endpoint:
+        parsed = urlparse(str(endpoint))
+        options["endpoint_override"] = parsed.netloc + parsed.path.rstrip("/")
+        options["scheme"] = parsed.scheme or "https"
+    if integration.get("forcePathStyle"):
+        options["force_virtual_addressing"] = False
+    filesystem = fs.S3FileSystem(
+        **{key: value for key, value in options.items() if value is not None}
+    )
+    root = "/".join(part for part in (bucket, prefix) if part)
+    return filesystem, root, bucket
+
+
+def _resolve_blob_key(key: str, root: str, anchor: str) -> str:
+    normalized = key.lstrip("/")
+    if normalized.startswith(f"{anchor}/") or normalized == anchor:
+        return normalized
+    if root.startswith("/"):
+        return normalized if key.startswith("/") else f"{root.rstrip('/')}/{normalized}"
+    return f"{anchor}/{normalized}" if anchor else normalized
+
+
+def _manifest_window(manifest: dict[str, Any]) -> tuple[datetime | None, datetime | None]:
+    window = manifest.get("window") or {}
+    return parse_datetime(window.get("minTimestamp")), parse_datetime(window.get("maxTimestamp"))
+
+
+def _windows_overlap(start: datetime, end: datetime, requested: Window) -> bool:
+    return (requested.start is None or end >= requested.start) and (
+        requested.end is None or start < requested.end
+    )
+
+
+def _legacy_blob_milliseconds(integration: dict[str, Any]) -> bool:
+    created = parse_datetime(integration.get("createdAt"))
+    return created is not None and created < datetime(2026, 4, 1, tzinfo=UTC)
+
+
+def _normalize_blob_observation(
+    row: dict[str, Any],
+    legacy_milliseconds: bool,
+) -> dict[str, Any]:
+    latency = _number(row.get("latency"))
+    first_token = _number(row.get("time_to_first_token"))
+    if legacy_milliseconds:
+        latency = latency / 1000 if latency is not None else None
+        first_token = first_token / 1000 if first_token is not None else None
+    return compact(
+        {
+            "id": row.get("id"),
+            "traceId": row.get("trace_id"),
+            "parentObservationId": row.get("parent_observation_id"),
+            "name": row.get("name"),
+            "type": row.get("type"),
+            "startTime": row.get("start_time"),
+            "endTime": row.get("end_time"),
+            "level": row.get("level"),
+            "statusMessage": row.get("status_message"),
+            "input": row.get("input"),
+            "output": row.get("output"),
+            "metadata": _parse_json(row.get("metadata")) or {},
+            "providedModelName": row.get("provided_model_name"),
+            "modelParameters": _parse_json(row.get("model_parameters")),
+            "usageDetails": _parse_json(row.get("usage_details")) or {},
+            "costDetails": _parse_json(row.get("cost_details")) or {},
+            "totalCost": row.get("total_cost"),
+            "latency": latency,
+            "timeToFirstToken": first_token,
+            "environment": row.get("environment"),
+            "version": row.get("version"),
+            "userId": row.get("user_id"),
+            "sessionId": row.get("session_id"),
+            "traceName": row.get("trace_name"),
+            "tags": row.get("tags"),
+            "release": row.get("release"),
+            "promptId": row.get("prompt_id"),
+            "promptName": row.get("prompt_name"),
+            "promptVersion": row.get("prompt_version"),
+        }
+    )
+
+
+def _normalize_blob_score(row: dict[str, Any]) -> dict[str, Any]:
+    dataset_run_id = row.get("dataset_run_id")
+    observation_id = row.get("observation_id")
+    trace_id = row.get("trace_id")
+    if dataset_run_id:
+        subject = {"kind": "dataset_run", "id": dataset_run_id}
+    elif observation_id:
+        subject = {"kind": "observation", "id": observation_id, "traceId": trace_id}
+    else:
+        subject = {"kind": "trace", "id": trace_id}
+    value = (
+        row.get("string_value")
+        if str(row.get("data_type")).upper()
+        in {
+            "CATEGORICAL",
+            "TEXT",
+        }
+        else row.get("value")
+    )
+    return compact(
+        {
+            "id": row.get("id"),
+            "name": row.get("name"),
+            "value": value,
+            "timestamp": row.get("timestamp") or row.get("created_at"),
+            "comment": row.get("comment"),
+            "dataType": row.get("data_type"),
+            "source": row.get("source"),
+            "subject": subject,
+        }
+    )
+
+
+def _blob_score_event(row: dict[str, Any], window: Window) -> dict[str, Any] | None:
+    normalized = _normalize_blob_score(row)
+    timestamp = parse_datetime(normalized.get("timestamp"))
+    if timestamp is not None and (
+        (window.start is not None and timestamp < window.start)
+        or (window.end is not None and timestamp >= window.end)
+    ):
+        return None
+    return _score(normalized)
 
 
 def _usage_metrics(usage: dict[str, Any]) -> dict[str, Any]:

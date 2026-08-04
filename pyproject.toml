@@ -11,9 +11,11 @@ requires-python = ">=3.13,<3.14"
 license = "MIT"
 authors = [{ name = "Braintrust" }]
 dependencies = [
+  "arize>=8,<9",
   "httpx>=0.28,<1",
   "opik>=2.2.11,<3",
   "pydantic-settings>=2.10,<3",
+  "pyarrow>=18,<22",
   "rich>=14.1,<15",
   "typer>=0.16,<1",
 ]

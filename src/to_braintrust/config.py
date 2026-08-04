@@ -63,10 +63,12 @@ class Settings(BaseSettings):
     langfuse_base_url: str = "https://cloud.langfuse.com"
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None
+    langfuse_blob_export_uri: str | None = None
 
     langsmith_endpoint: str = "https://api.smith.langchain.com"
     langsmith_api_key: str | None = None
     langsmith_workspace_id: str | None = None
+    langsmith_bulk_export_destination_id: str | None = None
 
     arize_url: str = "https://api.arize.com"
     arize_api_key: str | None = None

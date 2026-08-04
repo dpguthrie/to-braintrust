@@ -2,11 +2,28 @@ import copy
 from datetime import UTC, datetime
 
 from to_braintrust.config import Settings
-from to_braintrust.models import CatalogItem, ResourceKind, Window
+from to_braintrust.models import CatalogItem, ExtractionMode, ResourceKind, Window
 from to_braintrust.sources import registry
-from to_braintrust.sources.arize import ArizeConnector, _span_filter
-from to_braintrust.sources.langfuse import LangfuseConnector
-from to_braintrust.sources.langsmith import LangSmithConnector
+from to_braintrust.sources.arize import (
+    ARIZE_FLIGHT_FINGERPRINT,
+    ArizeConnector,
+    _normalize_flight_span,
+    _span_filter,
+)
+from to_braintrust.sources.langfuse import (
+    LANGFUSE_BLOB_FINGERPRINT,
+    LangfuseConnector,
+    _normalize_blob_observation,
+    _normalize_blob_score,
+    _prepare_blob_bundle,
+)
+from to_braintrust.sources.langsmith import (
+    LANGSMITH_BULK_FINGERPRINT,
+    LangSmithConnector,
+    _decode_window_cursor,
+    _encode_window_cursor,
+    _normalize_export_run,
+)
 
 
 class FakeHttp:
@@ -115,7 +132,12 @@ async def test_langfuse_dataset_and_observations_are_mapped() -> None:
     assert observation["metrics"]["latency"] == 1
     assert observation["metrics"]["time_to_first_token"] == 0.2
     assert observation["input"] == {"prompt": "hello"}
-    assert root["metadata"]["tags"] == ["production"]
+    # Langfuse only denormalizes the trace's tags onto each observation, so they
+    # land once on the root instead of being repeated on every span.
+    assert root["tags"] == ["production"]
+    assert "tags" not in root["metadata"]
+    assert "tags" not in observation
+    assert "tags" not in observation["metadata"]
     score = next(iter(log_pages[1].items))
     assert score["span_attributes"]["purpose"] == "scorer"
     assert score["scores"] == {"correct": 1.0}
@@ -128,6 +150,129 @@ async def test_langfuse_dataset_and_observations_are_mapped() -> None:
     score_call = connector.http.calls[2]
     assert score_call[2]["params"]["limit"] == 100
     assert score_call[2]["params"]["fields"] == "details,subject"
+
+
+async def test_langfuse_auto_uses_readable_enriched_blob_export(monkeypatch, tmp_path) -> None:
+    connector = object.__new__(LangfuseConnector)
+    connector.project_id = "project-1"
+    connector.blob_export_uri = None
+    connector.state_dir = tmp_path
+    connector.http = FakeHttp(
+        [
+            {
+                "data": [
+                    {
+                        "id": "integration-1",
+                        "projectId": "project-1",
+                        "enabled": True,
+                        "fileType": "PARQUET",
+                        "exportSource": "OBSERVATIONS_V2",
+                        "exportFieldGroups": [],
+                    }
+                ]
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "to_braintrust.sources.langfuse._can_read_blob_integration",
+        lambda integration: True,
+    )
+    logs = CatalogItem(ResourceKind.LOGS, "project-1", "Support")
+
+    plans = await connector.prepare_extraction([logs], ExtractionMode.AUTO)
+
+    assert plans[logs.checkpoint_key].transport == "blob"
+    assert plans[logs.checkpoint_key].fingerprint == LANGFUSE_BLOB_FINGERPRINT
+
+
+def test_langfuse_blob_rows_normalize_to_api_shapes() -> None:
+    observation = _normalize_blob_observation(
+        {
+            "id": "observation-1",
+            "trace_id": "trace-1",
+            "parent_observation_id": "parent-1",
+            "start_time": "2026-01-01 00:00:00.000000",
+            "input": '{"prompt":"hi"}',
+            "metadata": '{"split":"test"}',
+            "usage_details": '{"input":2,"output":3}',
+            "latency": 500,
+        },
+        legacy_milliseconds=True,
+    )
+    score = _normalize_blob_score(
+        {
+            "id": "score-1",
+            "trace_id": "trace-1",
+            "observation_id": "observation-1",
+            "name": "quality",
+            "data_type": "CATEGORICAL",
+            "value": 0,
+            "string_value": "great",
+        }
+    )
+
+    assert observation["traceId"] == "trace-1"
+    assert observation["metadata"] == {"split": "test"}
+    assert observation["usageDetails"] == {"input": 2, "output": 3}
+    assert observation["latency"] == 0.5
+    assert score["value"] == "great"
+    assert score["subject"] == {
+        "kind": "observation",
+        "id": "observation-1",
+        "traceId": "trace-1",
+    }
+
+
+def test_langfuse_manifest_bundle_uses_manifest_file_keys(tmp_path) -> None:
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = tmp_path / "blob"
+    observations = root / "project-1" / "observations_v2" / "part.parquet"
+    scores = root / "project-1" / "scores" / "part.parquet"
+    manifests = root / "project-1" / "manifests"
+    observations.parent.mkdir(parents=True)
+    scores.parent.mkdir(parents=True)
+    manifests.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist([{"id": "observation-1"}]), observations)
+    pq.write_table(pa.Table.from_pylist([{"id": "score-1"}]), scores)
+    (manifests / "20260101.json").write_text(
+        json.dumps(
+            {
+                "window": {
+                    "minTimestamp": "2026-01-01T00:00:00Z",
+                    "maxTimestamp": "2026-01-02T00:00:00Z",
+                },
+                "files": [
+                    {
+                        "key": "project-1/observations_v2/part.parquet",
+                        "table": "observations_v2",
+                        "format": "parquet",
+                    },
+                    {
+                        "key": "project-1/scores/part.parquet",
+                        "table": "scores",
+                        "format": "parquet",
+                    },
+                ],
+            }
+        )
+    )
+
+    bundle = _prepare_blob_bundle(
+        {"rootUri": root.as_uri(), "projectId": "project-1"},
+        "project-1",
+        Window(
+            start=datetime(2026, 1, 1, tzinfo=UTC),
+            end=datetime(2026, 1, 3, tzinfo=UTC),
+        ),
+        tmp_path / "local",
+    )
+
+    assert len(bundle["observations"]) == 1
+    assert len(bundle["scores"]) == 1
 
 
 async def test_langfuse_catalog_uses_required_experiment_window_and_cursor() -> None:
@@ -174,7 +319,10 @@ async def test_langfuse_experiment_items_preserve_io_scores_and_metrics() -> Non
             {
                 "data": [
                     {
+                        # `id` is the observation id; `experimentItemId` is the
+                        # dataset item, confirmed against Langfuse Cloud v4.
                         "id": "run-1",
+                        "experimentItemId": "dataset-item-1",
                         "input": '{"question":"Why?"}',
                         "output": '{"answer":"Because"}',
                         "expectedOutput": '{"answer":"Because"}',
@@ -226,6 +374,10 @@ async def test_langfuse_experiment_items_preserve_io_scores_and_metrics() -> Non
     assert "scores" not in sentiment
     assert sentiment["metadata"]["langfuse"]["mapped_as"] == "categorical"
     assert sentiment["metadata"]["langfuse"]["comment"] == "Friendly response"
+    assert root["origin"] == {
+        "object_type": "dataset",
+        "id": "langfuse:dataset-item:dataset-item-1",
+    }
     params = connector.http.calls[0][2]["params"]
     assert params["fromStartTime"] == "2026-01-01T00:00:00Z"
     assert params["toStartTime"] == "2026-02-01T00:00:00Z"
@@ -259,6 +411,7 @@ async def test_langsmith_cursor_and_run_hierarchy_are_preserved(tmp_path) -> Non
                             "invocation_params": {"temperature": 0.2},
                         },
                         "feedback_stats": {"correct": {"avg": 1, "count": 3}},
+                        "tags": ["production", "  regression  ", ""],
                     },
                     {
                         "id": "child-run",
@@ -267,6 +420,7 @@ async def test_langsmith_cursor_and_run_hierarchy_are_preserved(tmp_path) -> Non
                         "name": "model",
                         "run_type": "llm",
                         "start_time": "2026-01-01T00:00:00Z",
+                        "tags": ["retrieval"],
                     },
                 ],
                 "cursors": {"next": "opaque-next"},
@@ -301,8 +455,232 @@ async def test_langsmith_cursor_and_run_hierarchy_are_preserved(tmp_path) -> Non
     }
     assert first_page_items[1]["span_parents"] == ["langsmith:trace:root-run"]
     assert first_page_items[1]["span_attributes"]["type"] == "llm"
+    # Each LangSmith run carries its own tags, so they stay on their own span.
+    assert first_page_items[0]["tags"] == ["production", "regression"]
+    assert first_page_items[1]["tags"] == ["retrieval"]
+    assert "tags" not in first_page_items[0]["metadata"]
     assert connector.http.calls[0][2]["json"]["end_time"] == "2026-02-01T00:00:00Z"
     assert "cursor" not in connector.http.calls[0][2]["json"]
+
+
+async def test_langsmith_auto_uses_readable_managed_export(monkeypatch, tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.http = FakeHttp(
+        [
+            {
+                "data": [
+                    {
+                        "id": "destination-1",
+                        "config": {"bucket_name": "exports", "prefix": "langsmith"},
+                    }
+                ]
+            }
+        ]
+    )
+    connector.bulk_destination_id = None
+    connector.state_dir = tmp_path
+    monkeypatch.setattr(
+        "to_braintrust.sources.langsmith._can_read_destination",
+        lambda destination: True,
+    )
+    logs = CatalogItem(ResourceKind.LOGS, "project-1", "Support")
+
+    plans = await connector.prepare_extraction([logs], ExtractionMode.AUTO)
+
+    assert plans[logs.checkpoint_key].transport == "bulk"
+    assert plans[logs.checkpoint_key].fingerprint == LANGSMITH_BULK_FINGERPRINT
+
+
+async def test_langsmith_auto_falls_back_without_export_destination(tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.http = FakeHttp([{"data": []}])
+    connector.bulk_destination_id = None
+    connector.state_dir = tmp_path
+    logs = CatalogItem(ResourceKind.LOGS, "project-1", "Support")
+
+    plans = await connector.prepare_extraction([logs], ExtractionMode.AUTO)
+
+    assert plans[logs.checkpoint_key].transport == "api"
+
+
+def test_langsmith_parquet_rows_normalize_json_and_identifiers() -> None:
+    row = _normalize_export_run(
+        {
+            "id": 123,
+            "trace_id": 456,
+            "inputs": '{"question":"why"}',
+            "outputs": '{"answer":"because"}',
+            "extra": '{"metadata":{"model":"test"}}',
+            "feedback_stats": '{"correct":{"avg":1}}',
+            "tags": '["production"]',
+        }
+    )
+
+    assert row["id"] == "123"
+    assert row["trace_id"] == "456"
+    assert row["inputs"] == {"question": "why"}
+    assert row["feedback_stats"] == {"correct": {"avg": 1}}
+    assert row["tags"] == ["production"]
+
+
+async def test_langsmith_automatically_slices_run_queries_into_weeks(tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    from to_braintrust.lookup import JsonLookup
+
+    connector.lookup = JsonLookup(tmp_path / "source-cache.sqlite", "langsmith")
+    connector.http = FakeHttp(
+        [
+            {"runs": [], "cursors": {}},
+            {"runs": [], "cursors": {}},
+            {"runs": [], "cursors": {}},
+        ]
+    )
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+    window = Window(
+        start=datetime(2026, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 1, 16, tzinfo=UTC),
+    )
+
+    pages = [page async for page in connector.pages(item, window=window, cursor=None)]
+
+    bodies = [call[2]["json"] for call in connector.http.calls]
+    assert [(body["start_time"], body["end_time"]) for body in bodies] == [
+        ("2026-01-01T00:00:00Z", "2026-01-08T00:00:00Z"),
+        ("2026-01-08T00:00:00Z", "2026-01-15T00:00:00Z"),
+        ("2026-01-15T00:00:00Z", "2026-01-16T00:00:00Z"),
+    ]
+    assert [page.number for page in pages] == [1, 2, 3]
+    assert _decode_window_cursor(pages[0].next_cursor) == (
+        datetime(2026, 1, 8, tzinfo=UTC),
+        None,
+    )
+    assert pages[-1].next_cursor is None
+
+
+async def test_langsmith_window_cursor_resumes_api_page_and_next_week(tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    from to_braintrust.lookup import JsonLookup
+
+    connector.lookup = JsonLookup(tmp_path / "source-cache.sqlite", "langsmith")
+    connector.http = FakeHttp(
+        [
+            {"runs": [], "cursors": {}},
+            {"runs": [], "cursors": {}},
+        ]
+    )
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    resume_cursor = _encode_window_cursor(start, "opaque-page")
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+
+    pages = [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(start=start, end=datetime(2026, 1, 9, tzinfo=UTC)),
+            cursor=resume_cursor,
+        )
+    ]
+
+    first_body = connector.http.calls[0][2]["json"]
+    assert first_body["start_time"] == "2026-01-01T00:00:00Z"
+    assert first_body["end_time"] == "2026-01-08T00:00:00Z"
+    assert first_body["cursor"] == "opaque-page"
+    assert pages[0].cursor == resume_cursor
+    assert _decode_window_cursor(pages[0].next_cursor) == (
+        datetime(2026, 1, 8, tzinfo=UTC),
+        None,
+    )
+    assert "cursor" not in connector.http.calls[1][2]["json"]
+
+
+async def test_langsmith_paginates_within_a_week_without_boundary_duplicates(tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    from to_braintrust.lookup import JsonLookup
+
+    connector.lookup = JsonLookup(tmp_path / "source-cache.sqlite", "langsmith")
+    connector.http = FakeHttp(
+        [
+            {
+                "runs": [
+                    {
+                        "id": "boundary-run",
+                        "start_time": "2026-01-08T00:00:00Z",
+                    }
+                ],
+                "cursors": {"next": "next-page"},
+            },
+            {"runs": [], "cursors": {}},
+            {"runs": [], "cursors": {}},
+        ]
+    )
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+
+    pages = [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(start=start, end=datetime(2026, 1, 9, tzinfo=UTC)),
+            cursor=None,
+        )
+    ]
+
+    assert list(pages[0].items) == []
+    assert _decode_window_cursor(pages[0].next_cursor) == (start, "next-page")
+    assert connector.http.calls[1][2]["json"]["cursor"] == "next-page"
+    assert connector.http.calls[1][2]["json"]["end_time"] == "2026-01-08T00:00:00Z"
+    assert connector.http.calls[2][2]["json"]["start_time"] == "2026-01-08T00:00:00Z"
+
+
+async def test_langsmith_raw_checkpoint_cursor_keeps_legacy_query(tmp_path) -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    from to_braintrust.lookup import JsonLookup
+
+    connector.lookup = JsonLookup(tmp_path / "source-cache.sqlite", "langsmith")
+    connector.http = FakeHttp([{"runs": [], "cursors": {}}])
+    item = CatalogItem(ResourceKind.LOGS, "project-1", "production")
+
+    pages = [
+        page
+        async for page in connector.pages(
+            item,
+            window=Window(
+                start=datetime(2026, 1, 1, tzinfo=UTC),
+                end=datetime(2026, 2, 1, tzinfo=UTC),
+            ),
+            cursor="old-opaque-cursor",
+        )
+    ]
+
+    body = connector.http.calls[0][2]["json"]
+    assert body["start_time"] == "2026-01-01T00:00:00Z"
+    assert body["end_time"] == "2026-02-01T00:00:00Z"
+    assert body["cursor"] == "old-opaque-cursor"
+    assert pages[0].cursor == "old-opaque-cursor"
+
+
+async def test_langsmith_log_catalog_preserves_project_start_time() -> None:
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    connector.http = FakeHttp(
+        [
+            [
+                {
+                    "id": "project-1",
+                    "name": "production",
+                    "start_time": "2026-01-02T03:04:05Z",
+                }
+            ]
+        ]
+    )
+
+    catalog = await connector.catalog({ResourceKind.LOGS})
+
+    assert catalog.items[0].created_at == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def test_langsmith_combines_tag_and_raw_filters() -> None:
@@ -332,7 +710,7 @@ async def test_langsmith_experiment_uses_disk_backed_dataset_lookup(tmp_path) ->
                     "id": "example-1",
                     "inputs": {"question": "What is 2+2?"},
                     "outputs": {"answer": "4"},
-                    "metadata": {"split": "test"},
+                    "metadata": {"split": "test", "dataset_split": ["regression"]},
                 }
             ],
             {
@@ -345,6 +723,7 @@ async def test_langsmith_experiment_uses_disk_backed_dataset_lookup(tmp_path) ->
                         "outputs": {"answer": "4"},
                         "reference_example_id": "example-1",
                         "feedback_stats": {"correct": {"avg": 1, "count": 3}},
+                        "tags": ["candidate-v2"],
                     }
                 ],
                 "cursors": {},
@@ -373,7 +752,171 @@ async def test_langsmith_experiment_uses_disk_backed_dataset_lookup(tmp_path) ->
     assert root["metadata"]["langsmith_run_id"] == "run-1"
     assert score["scores"] == {"correct": 1.0}
     assert score["metadata"]["langsmith"]["count"] == 3
+    # The run's own tags merge with the splits of the dataset row it evaluated.
+    assert root["tags"] == ["candidate-v2", "regression"]
+    # The eval root references its dataset row; the scorer child does not.
+    assert root["origin"] == {
+        "object_type": "dataset",
+        "id": "langsmith:dataset-item:example-1",
+    }
+    assert "origin" not in score
     assert connector.lookup.completed("dataset-1")
+
+
+async def test_langsmith_dataset_splits_become_record_tags(tmp_path) -> None:
+    from to_braintrust.lookup import JsonLookup
+
+    connector = object.__new__(LangSmithConnector)
+    connector.page_size = 100
+    connector.lookup = JsonLookup(tmp_path / "source-cache.sqlite", "langsmith")
+    connector.http = FakeHttp(
+        [
+            [
+                {
+                    "id": "example-1",
+                    "inputs": {"question": "What is 2+2?"},
+                    "outputs": {"answer": "4"},
+                    "metadata": {"dataset_split": ["test", "regression"]},
+                },
+                {
+                    "id": "example-2",
+                    "inputs": {"question": "What is 3+3?"},
+                    "metadata": {"owner": "eval-team"},
+                },
+            ],
+        ]
+    )
+    dataset = CatalogItem(ResourceKind.DATASET, "dataset-1", "golden")
+
+    pages = [page async for page in connector.pages(dataset, window=Window(), cursor=None)]
+
+    split, unsplit = list(pages[0].items)
+    # Splits are LangSmith's row-cohort concept and its closest thing to tags.
+    assert split["tags"] == ["test", "regression"]
+    assert split["metadata"]["dataset_split"] == ["test", "regression"]
+    # An example outside any split stays untagged.
+    assert "tags" not in unsplit
+
+
+async def test_arize_uses_documented_catalog_page_limits() -> None:
+    connector = object.__new__(ArizeConnector)
+    connector.page_size = 500
+    connector.http = FakeHttp(
+        [
+            {
+                "spaces": [{"id": "space-1", "name": "Production"}],
+                "pagination": {"has_more": False},
+            },
+            {
+                "datasets": [
+                    {
+                        "id": "dataset-1",
+                        "name": "Cases",
+                        "space_id": "space-1",
+                    }
+                ],
+                "pagination": {"has_more": False},
+            },
+            {
+                "projects": [
+                    {
+                        "id": "project-1",
+                        "name": "Assistant",
+                        "space_id": "space-1",
+                    }
+                ],
+                "pagination": {"has_more": False},
+            },
+            {
+                "experiments": [
+                    {
+                        "id": "experiment-1",
+                        "name": "Candidate",
+                        "dataset_id": "dataset-1",
+                    }
+                ],
+                "pagination": {"has_more": False},
+            },
+        ]
+    )
+
+    await connector.catalog(set(ResourceKind))
+
+    assert {path: options["params"]["limit"] for _, path, options in connector.http.calls} == {
+        "/v2/spaces": 100,
+        "/v2/datasets": 100,
+        "/v2/projects": 100,
+        "/v2/experiments": 100,
+    }
+
+
+async def test_arize_auto_uses_flight_only_for_logs(monkeypatch, tmp_path) -> None:
+    connector = object.__new__(ArizeConnector)
+    connector.arize_url = "https://api.arize.com"
+    connector.state_dir = tmp_path
+    monkeypatch.setattr(
+        "to_braintrust.sources.arize._flight_dependencies_available",
+        lambda: True,
+    )
+    logs = CatalogItem(ResourceKind.LOGS, "project-1", "Support")
+    dataset = CatalogItem(ResourceKind.DATASET, "dataset-1", "Golden")
+
+    plans = await connector.prepare_extraction([logs, dataset], ExtractionMode.AUTO)
+
+    assert plans[logs.checkpoint_key].transport == "flight"
+    assert plans[logs.checkpoint_key].fingerprint == ARIZE_FLIGHT_FINGERPRINT
+    assert plans[dataset.checkpoint_key].transport == "api"
+
+
+async def test_arize_explicit_bulk_rejects_incomplete_resources(monkeypatch, tmp_path) -> None:
+    connector = object.__new__(ArizeConnector)
+    connector.arize_url = "https://api.arize.com"
+    connector.state_dir = tmp_path
+    monkeypatch.setattr(
+        "to_braintrust.sources.arize._flight_dependencies_available",
+        lambda: True,
+    )
+    dataset = CatalogItem(ResourceKind.DATASET, "dataset-1", "Golden")
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="complete for logs only"):
+        await connector.prepare_extraction([dataset], ExtractionMode.BULK)
+
+
+def test_arize_flight_rows_are_normalized_to_rest_shape() -> None:
+    normalized = _normalize_flight_span(
+        {
+            "context.trace_id": "trace-1",
+            "context.span_id": "span-1",
+            "parent_span_id": "parent-1",
+            "span.name": "model",
+            "span.kind": "LLM",
+            "span.status_code": "ERROR",
+            "span.status_message": "bad response",
+            "span.start_time": 1_767_225_600_000_000_000,
+            "span.end_time": 1_767_225_601_000_000_000,
+            "attributes.input.value": '{"prompt":"hello"}',
+            "attributes.llm.token_count.total": 5,
+            "eval.correct.score": 1.0,
+            "eval.correct.label": "pass",
+            "annotation.quality.score": 4,
+            "annotation.quality.explanation": "reviewed",
+        }
+    )
+
+    assert normalized["context"] == {"trace_id": "trace-1", "span_id": "span-1"}
+    assert normalized["parent_id"] == "parent-1"
+    assert normalized["name"] == "model"
+    assert normalized["kind"] == "LLM"
+    assert normalized["start_time"] == datetime(2026, 1, 1, tzinfo=UTC)
+    assert normalized["attributes"]["input.value"] == {"prompt": "hello"}
+    assert normalized["attributes"]["llm.token_count.total"] == 5
+    assert normalized["evaluations"]["correct"] == {"score": 1.0, "label": "pass"}
+    assert normalized["annotations"]["quality"] == {
+        "score": 4,
+        "explanation": "reviewed",
+    }
 
 
 async def test_arize_span_mapping_and_cursor_pagination() -> None:
@@ -394,6 +937,8 @@ async def test_arize_span_mapping_and_cursor_pagination() -> None:
                             "input.value": {"prompt": "hi"},
                             "output.value": {"text": "hello"},
                             "llm.token_count.prompt": 4,
+                            # OpenInference encodes `tag.tags` as a JSON string.
+                            "tag.tags": '["shopping","travel"]',
                         },
                         "evaluations": {"correct": {"score": 0.8}},
                         "annotations": [
@@ -436,7 +981,12 @@ async def test_arize_span_mapping_and_cursor_pagination() -> None:
     assert first_page_items[1]["scores"]["correct"] == 0.8
     assert first_page_items[1]["metrics"]["quality"] == 4
     assert first_page_items[1]["metadata"]["annotations"][0]["label"] == "excellent"
+    # Arize tags each span individually, and its span list has no trace envelope
+    # to hold them, so the synthetic root stays untagged.
+    assert first_page_items[1]["tags"] == ["shopping", "travel"]
+    assert "tags" not in first_page_items[0]
     assert connector.http.calls[0][2]["json"]["start_time"].startswith("1970-")
+    assert connector.http.calls[0][2]["params"]["limit"] == 500
     assert "cursor" not in connector.http.calls[0][2]["params"]
 
 
@@ -538,6 +1088,10 @@ async def test_arize_experiment_uses_disk_backed_dataset_lookup(tmp_path) -> Non
     root, score, annotation, review = pages[0].items
     assert root["input"] == "What is 2+2?"
     assert root["expected"] == "4"
+    assert root["origin"] == {
+        "object_type": "dataset",
+        "id": "arize:dataset-item:example-1",
+    }
     assert root["metrics"]["latency"] == 0.12
     assert root["metadata"]["model"] == "gpt-4o"
     assert score["scores"] == {"correct": 1.0}
@@ -549,6 +1103,7 @@ async def test_arize_experiment_uses_disk_backed_dataset_lookup(tmp_path) -> Non
     assert review["metadata"]["arize"]["mapped_as"] == "categorical"
     assert review["metadata"]["arize"]["text"] == "Human approved"
     assert connector.lookup.completed("dataset-1@version-1")
+    assert [call[2]["params"]["limit"] for call in connector.http.calls] == [500, 500]
 
 
 async def test_arize_experiment_rows_respect_date_window(tmp_path) -> None:

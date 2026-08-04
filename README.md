@@ -49,9 +49,101 @@ details remain in source-namespaced metadata. Categorical feedback is retained
 as a scorer span with its original value rather than being coerced into a
 numeric score.
 
+## Tags
+
+Source tags become native Braintrust tags rather than metadata, mapped one to
+one and normalized into a single list per row: blanks and repeats are dropped,
+and Arize's JSON-encoded `tag.tags` attribute is decoded. Because each platform
+tags different things, tags land wherever the source actually applied them.
+
+| Source | Tags come from | Where they land in Braintrust |
+|---|---|---|
+| Opik | `tags` on traces, spans, dataset items, and experiments | Root span, child span, dataset record, and the experiment object |
+| Langfuse | `tags` on traces, denormalized by the API onto each observation | Trace root span only, since the tags belong to the trace |
+| LangSmith | `tags` on every run; `metadata.dataset_split` on examples | The span that was tagged; dataset records for splits |
+| Arize | OpenInference `tag.tags` span attribute | The span that was tagged |
+
+Experiment rows additionally inherit the tags of the dataset row they evaluated,
+which is what Braintrust's own eval framework does when it puts a dataset row's
+tags on the eval span. A row's own tags are merged with the inherited ones, and
+inheritance stops at the row's root span rather than reaching its task and scorer
+children.
+
+Braintrust aggregates a trace's span tags for display at the trace level, so
+tags applied deep in a trace stay discoverable from its root. Tags are shared
+project settings, so add the migrated tag names in the destination project's tag
+settings to control their color and description.
+
+Object-level tags are the exception. Opik tags experiments as objects, and those
+tags belong to no row, so they are applied through Braintrust's REST API once
+the destination object exists rather than through `bt sync`, which writes only
+rows. That means they need `BRAINTRUST_API_KEY`: a `bt` login profile alone
+cannot authenticate them. Objects that received no rows are skipped, and the
+tags reapply on a resumed run even when the rows themselves are already
+checkpointed. The patch replaces the object's tag list, so tags added by hand in
+Braintrust on a migrated experiment are overwritten.
+
+No source currently tags datasets as objects, and Langfuse and Arize have no tag
+list on dataset rows or experiment objects at all; those columns are empty
+because the platform has nothing to migrate, not because the mapping skips them.
+
+## Dataset row links
+
+Every experiment row records which dataset row it evaluated, in the same
+`origin` reference Braintrust's own eval framework writes. That powers "go to
+origin" from an experiment row and the dataset-row activity view, which shows one
+test case's output and scores across every experiment that ran it.
+
+| Source | Experiment row identifies its dataset row by |
+|---|---|
+| Opik | `dataset_item_id` on the experiment result |
+| Langfuse | `experimentItemId`, which is the dataset item rather than the experiment item's own row |
+| LangSmith | `reference_example_id` on the root run |
+| Arize | `example_id` on the experiment run |
+
+The link needs the destination dataset's Braintrust ID, so it is resolved after
+that dataset's rows are uploaded and stamped on during streaming. Migrating
+experiments without their dataset therefore cannot produce links, and the run
+says so rather than writing a reference that resolves to nothing. Selecting
+`--resources datasets,experiments` together is what enables the feature. The link
+is placed on the row's root span only, matching Braintrust, which aggregates
+scores from child scorer spans for display.
+
+## Extraction routes
+
+The default `--extract auto` chooses the fastest complete route separately for
+each selected resource and prints that choice before migration begins. No
+provider-specific page-size or transport tuning is required.
+
+| Source | Accelerated route | Automatic behavior |
+|---|---|---|
+| Arize | Arrow Flight to Parquet | Used for logs on Arize Cloud. The space ID is discovered from the catalog; `ARIZE_SPACE_ID` is not required. Datasets and experiments use their APIs. |
+| LangSmith | Managed Parquet export to S3-compatible storage | Used for logs and experiment runs when exactly one configured destination is readable with local storage credentials. Dataset examples use the API, including expected values needed by experiments. |
+| Langfuse | Enriched-observation and score files from completed manifests | Used for logs when a readable, sufficiently complete Parquet integration is available. The API fills history or live-tail gaps caused by the export schedule. Datasets and experiments use their APIs. |
+| Opik | API | Uses the provider's documented maximum page sizes. |
+
+Use `--extract api` for the universally available route. Use `--extract bulk`
+to require an accelerated route and fail during preflight if the selected
+resources or storage access cannot support it; this prevents silent partial
+migrations. Changing routes while a resource has an active checkpoint is
+rejected, because API and file cursors are not interchangeable.
+
+LangSmith and Langfuse write exports into customer-owned object storage. The
+migrator needs list/read access through the standard local cloud credential
+chain; provider-stored write credentials are deliberately not returned by
+their APIs. LangSmith automatically selects a sole destination, or accepts
+`LANGSMITH_BULK_EXPORT_DESTINATION_ID` when several exist. Langfuse can discover
+an integration with an organization-scoped key; alternatively,
+`LANGFUSE_BLOB_EXPORT_URI` can point at its configured prefix. These features
+remain optional: `auto` falls back to the API when an export is unavailable.
+
+See the provider documentation for [LangSmith bulk exports](https://docs.langchain.com/langsmith/data-export),
+[Langfuse blob exports](https://langfuse.com/docs/api-and-data-platform/features/export-to-blob-storage),
+and [Arize span exports](https://arize.com/docs/api-clients/python/version-8/client-resources/spans).
+
 ## How it scales
 
-The migrator never downloads a complete resource before uploading it:
+API extraction never downloads a complete resource before uploading it:
 
 ```text
 source page → map one event at a time → rolling NDJSON → bt sync → checkpoint
@@ -68,12 +160,20 @@ source page → map one event at a time → rolling NDJSON → bt sync → check
   page.
 - Retries honor `Retry-After`, use jittered exponential backoff, and coordinate
   request concurrency.
+- LangSmith run exports are automatically divided into contiguous seven-day
+  windows. Requests across concurrent resources share proactive pacing at the
+  source's higher short-window limit, while each window and API cursor is
+  checkpointed for exact resume.
 - Stable destination IDs make safe replay idempotent.
+- File-based routes stream provider output to resumable Parquet caches under
+  the state directory, then read bounded row groups instead of materializing a
+  complete DataFrame. Completed files are reused after interruption.
 
 The automatic page target uses each bulk endpoint's documented maximum:
 2,000 for Opik, 1,000 for Langfuse v2 observations, 100 for LangSmith, and
-500 for Arize. Langfuse's numbered dataset endpoints and its experiment and
-score endpoints are capped independently at 100.
+500 for Arize spans, dataset examples, and experiment runs. Arize catalog
+endpoints are capped independently at 100. Langfuse's numbered dataset
+endpoints and its experiment and score endpoints are also capped at 100.
 
 Only one source response page and one event being serialized must fit in
 memory. Rolling partition disk usage is bounded by active and buffered
@@ -159,11 +259,15 @@ OPIK_URL=https://www.comet.com/opik/api
 LANGFUSE_PUBLIC_KEY=...
 LANGFUSE_SECRET_KEY=...
 LANGFUSE_BASE_URL=https://cloud.langfuse.com
+# Optional blob-prefix override when export discovery is unavailable
+LANGFUSE_BLOB_EXPORT_URI=s3://bucket/configured-prefix
 
 # LangSmith
 LANGSMITH_API_KEY=...
 LANGSMITH_WORKSPACE_ID=...
 LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+# Optional if more than one export destination is configured
+LANGSMITH_BULK_EXPORT_DESTINATION_ID=...
 
 # Arize
 ARIZE_API_KEY=...
@@ -182,15 +286,21 @@ v4. Braintrust authentication may also come from an existing authenticated
 State is stored under `.to-braintrust/<source>/` by default. Preserve this
 directory when running in Docker or on a temporary machine.
 
-Treat the state directory as sensitive. Rolling partitions contain source rows
-until their upload succeeds, and LangSmith or Arize experiment joins can leave
+Treat the state directory as sensitive. Rolling partitions and cached Parquet
+exports contain source rows, and LangSmith or Arize experiment joins can leave
 dataset examples in `source-cache.sqlite` for resume. Use encrypted storage,
-restrict filesystem permissions, and remove the state directory after the
-migration has been verified.
+restrict filesystem permissions, size it for the selected export window, and
+remove the state directory after the migration has been verified.
 
 When `--end` is omitted, the run start is checkpointed as a stable upper
 boundary for experiments and logs. An interrupted migration therefore resumes
 the same snapshot rather than including newly arriving data.
+
+For LangSmith logs and experiments, the effective range begins at the later of
+`--start` and the source project's creation/start time, then advances in
+seven-day windows. No tuning flag is required. Older checkpoints containing a
+raw LangSmith API cursor finish their original query unchanged; new or fresh
+migrations use window-aware checkpoints automatically.
 
 `Ctrl+C` is safe. Re-run the same command to resume. `--no-resume` ignores
 importer completion markers and passes `--fresh` to `bt sync`.
@@ -230,6 +340,7 @@ plus any LangSmith or Arize dataset lookup cache.
 | `--destination-project NAME` | Source project or `<Source> import` | Sends every selected resource to one Braintrust project unless a TOML route matches first. |
 | `--state-dir PATH` | `.to-braintrust/<source>` | Checkpoints, rolling partitions, and independent `bt sync` state. |
 | `--resume/--no-resume` | Resume | Reuse or restart importer and `bt sync` state. |
+| `--extract MODE` | `auto` | Select `auto`, force the universally available `api` route, or require `bulk` preflight. |
 | `--dry-run` | Off | Resolve inventory and routes without checking or writing Braintrust. |
 
 | Environment variable | Effective default | Controls |
@@ -242,9 +353,11 @@ plus any LangSmith or Arize dataset lookup cache.
 | `LANGFUSE_PUBLIC_KEY` | Required for Langfuse | Langfuse project public key. |
 | `LANGFUSE_SECRET_KEY` | Required for Langfuse | Langfuse project secret key. |
 | `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | Langfuse region or self-hosted API host. |
+| `LANGFUSE_BLOB_EXPORT_URI` | Discovered integration | Optional readable prefix override for Langfuse blob manifests. |
 | `LANGSMITH_API_KEY` | Required for LangSmith | LangSmith API authentication. |
 | `LANGSMITH_WORKSPACE_ID` | Key's default workspace | LangSmith workspace/tenant header. |
 | `LANGSMITH_ENDPOINT` | `https://api.smith.langchain.com` | LangSmith Cloud, hybrid, or self-hosted API host. |
+| `LANGSMITH_BULK_EXPORT_DESTINATION_ID` | Sole destination | Selects one destination when multiple LangSmith exports are configured. |
 | `ARIZE_API_KEY` | Required for Arize | Arize API authentication. |
 | `ARIZE_URL` | `https://api.arize.com` | Arize global, regional, or custom API host. |
 | `TO_BRAINTRUST_TIMEOUT_SECONDS` | `60` | Per-request source HTTP timeout. |

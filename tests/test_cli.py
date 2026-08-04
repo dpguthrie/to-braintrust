@@ -10,6 +10,7 @@ def test_migration_is_the_top_level_bt_only_command() -> None:
     assert "Usage:" in result.output
     assert "[OPTIONS]" in result.output
     assert "--projects" in result.output
+    assert "--extract" in result.output
     assert "Commands" not in result.output
     assert "--writer" not in result.output
 

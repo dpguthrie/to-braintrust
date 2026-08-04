@@ -18,7 +18,7 @@ from to_braintrust.config import (
     parse_resources,
 )
 from to_braintrust.migrate import Migrator
-from to_braintrust.models import Selection, Window
+from to_braintrust.models import ExtractionMode, Selection, Window
 from to_braintrust.progress import RichMigrationProgress
 from to_braintrust.sources import registry
 from to_braintrust.tuning import RuntimeTuning
@@ -83,6 +83,10 @@ def main(
     resume: Annotated[
         bool, typer.Option("--resume/--no-resume", help="Resume completed resources.")
     ] = True,
+    extract: Annotated[
+        ExtractionMode | None,
+        typer.Option(help="Extraction transport: auto, api, or bulk."),
+    ] = None,
     dry_run: Annotated[
         bool, typer.Option(help="Show selected routes without writing to Braintrust.")
     ] = False,
@@ -126,6 +130,7 @@ def main(
             routes=config_routes(file_data),
             default_destination_project=destination_project
             or selection_data.get("destination_project"),
+            extraction_mode=ExtractionMode(extract or selection_data.get("extract") or "auto"),
             dry_run=dry_run,
         )
         settings = Settings()
@@ -188,6 +193,8 @@ async def _run(
         f"{tuning.page_size:,}-record pages, "
         f"{tuning.partition_bytes // (1024 * 1024)} MiB partitions)"
     )
+    if connector_type.id == "langsmith":
+        typer.echo("LangSmith export: automatic 7-day windows with proactive API pacing")
     with RichMigrationProgress() as progress:
         source = connector_type(
             settings,

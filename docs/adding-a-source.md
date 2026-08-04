@@ -15,7 +15,7 @@ from typing import Any
 
 from to_braintrust.config import Settings
 from to_braintrust.models import Catalog, CatalogItem, Page, ResourceKind, Window
-from to_braintrust.source_mapping import dataset_event
+from to_braintrust.source_mapping import dataset_event, tag_list
 from to_braintrust.sources.base import SourceConnector, registry
 from to_braintrust.sources.http import HttpSource
 
@@ -58,6 +58,9 @@ class AcmeConnector(SourceConnector):
                     ResourceKind.DATASET,
                     str(raw["id"]),
                     str(raw["name"]),
+                    # Tags the source carries on the object itself, which the
+                    # engine applies once the destination object exists.
+                    tags=tuple(tag_list(raw.get("tags")) or ()),
                 )
                 for raw in response["data"]
             )
@@ -97,6 +100,7 @@ class AcmeConnector(SourceConnector):
                         input=raw["input"],
                         expected=raw.get("expected"),
                         metadata=raw.get("metadata"),
+                        tags=raw.get("tags"),
                     )
                     for raw in source_items
                 ),
@@ -111,6 +115,19 @@ class AcmeConnector(SourceConnector):
     async def close(self) -> None:
         await self.http.close()
 ```
+
+Pass source tags through `tags=` on `dataset_event`, `span_event`, and
+`experiment_event`; `tag_list` normalizes whatever shape the source returns.
+Place them where the source actually applied them: per-span if each span is
+tagged in its own right, or on the root only if the source tags the trace and
+merely denormalizes that list onto its spans.
+
+If the source records which dataset row an experiment row evaluated, pass
+`origin=dataset_origin(self.id, <source item id>)` on the experiment row's root
+span. Supply only the row identity: the engine resolves the destination dataset's
+Braintrust ID and completes the reference, or drops it when that dataset was not
+migrated. Put the experiment's source dataset ID on the catalog item's
+`context["dataset_id"]` so the engine can find it.
 
 Import the connector in `src/to_braintrust/sources/__init__.py`, add its
 credentials and endpoint to `Settings`, and add a fixture-based connector test.

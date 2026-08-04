@@ -4,7 +4,15 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import ClassVar
 
-from to_braintrust.models import Catalog, CatalogItem, Page, ResourceKind, Window
+from to_braintrust.models import (
+    Catalog,
+    CatalogItem,
+    ExtractionMode,
+    ExtractionPlan,
+    Page,
+    ResourceKind,
+    Window,
+)
 
 
 class SourceConnector(ABC):
@@ -19,6 +27,24 @@ class SourceConnector(ABC):
     display_name: ClassVar[str]
     default_page_size: ClassVar[int]
     maximum_page_size: ClassVar[int]
+
+    async def prepare_extraction(
+        self,
+        items: list[CatalogItem],
+        mode: ExtractionMode,
+    ) -> dict[str, ExtractionPlan]:
+        if mode is ExtractionMode.BULK:
+            raise RuntimeError(f"{self.display_name} does not support bulk extraction")
+        plans = {item.checkpoint_key: ExtractionPlan("api", "REST API", "api:v1") for item in items}
+        self.extraction_plans = plans
+        return plans
+
+    def extraction_plan(self, item: CatalogItem) -> ExtractionPlan:
+        plans = getattr(self, "extraction_plans", {})
+        return plans.get(
+            item.checkpoint_key,
+            ExtractionPlan("api", "REST API", "api:v1"),
+        )
 
     @abstractmethod
     async def catalog(self, resources: set[ResourceKind]) -> Catalog:

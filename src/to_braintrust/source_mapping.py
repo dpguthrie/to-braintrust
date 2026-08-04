@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
@@ -11,6 +13,56 @@ def source_id(source: str, kind: str, value: Any) -> str:
     return f"{source}:{kind}:{value}"
 
 
+def tag_list(*values: Any) -> list[str] | None:
+    """Merge source tag values into Braintrust's native tag list.
+
+    Sources disagree on how a tag list arrives: Opik and LangSmith return a JSON
+    array, Langfuse denormalizes the trace's array onto each observation, and
+    Arize's OpenInference `tag.tags` attribute is a JSON-encoded string in both
+    the REST and Parquet payloads. Blanks and repeats are dropped because
+    Braintrust rejects duplicate tags on a single row.
+    """
+    tags: dict[str, None] = {}
+    for value in values:
+        for tag in _tag_strings(value):
+            tags[tag] = None
+    return list(tags) or None
+
+
+def dataset_origin(source: str, item_id: Any) -> dict[str, Any] | None:
+    """Reference the dataset row that an experiment row was evaluated against.
+
+    Braintrust uses this to offer "go to origin" from an experiment row and to
+    show a dataset row's results across every experiment. `object_id` is
+    deliberately absent: it is the destination dataset's Braintrust ID, which
+    only the engine knows, so the engine fills it in before upload. `_xact_id` is
+    optional and omitted, matching how Braintrust's own SDK writes origins it
+    cannot supply a transaction for.
+    """
+    if item_id is None:
+        return None
+    return {"object_type": "dataset", "id": source_id(source, "dataset-item", item_id)}
+
+
+def _tag_strings(value: Any) -> Iterable[str]:
+    if value is None or isinstance(value, bool):
+        return ()
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                return _tag_strings(json.loads(text))
+            except json.JSONDecodeError:
+                pass
+        return (text,) if text else ()
+    if isinstance(value, dict):
+        return ()
+    if isinstance(value, Iterable):
+        return [text for tag in value for text in _tag_strings(tag)]
+    text = str(value).strip()
+    return (text,) if text else ()
+
+
 def dataset_event(
     source: str,
     item_id: Any,
@@ -19,6 +71,7 @@ def dataset_event(
     expected: Any = None,
     metadata: dict[str, Any] | None = None,
     created_at: Any = None,
+    tags: Any = None,
 ) -> dict[str, Any]:
     metadata = jsonable(metadata) or {}
     source_metadata = metadata.get(source) if isinstance(metadata.get(source), dict) else {}
@@ -27,6 +80,7 @@ def dataset_event(
             "id": source_id(source, "dataset-item", item_id),
             "input": jsonable(input),
             "expected": jsonable(expected),
+            "tags": tag_list(tags),
             "metadata": {
                 **metadata,
                 source: {**source_metadata, "item_id": str(item_id)},
@@ -53,6 +107,8 @@ def span_event(
     metrics: dict[str, Any] | None = None,
     scores: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    tags: Any = None,
+    origin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     root_id = source_id(source, "trace", trace_id)
     event_id = root_id if str(span_id) == str(trace_id) else source_id(source, "span", span_id)
@@ -79,6 +135,8 @@ def span_event(
             "error": jsonable(error),
             "metrics": {**timing, **numeric_values(metrics or {})},
             "scores": numeric_values(scores or {}, score_only=True) or None,
+            "tags": tag_list(tags),
+            "origin": origin,
             "metadata": {
                 **metadata,
                 source: {
@@ -105,6 +163,8 @@ def experiment_event(
     start: Any = None,
     end: Any = None,
     error: Any = None,
+    tags: Any = None,
+    origin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     event_id = source_id(source, "experiment-item", item_id)
     metadata = jsonable(metadata) or {}
@@ -121,6 +181,8 @@ def experiment_event(
             "output": jsonable(output),
             "expected": jsonable(expected),
             "error": jsonable(error),
+            "tags": tag_list(tags),
+            "origin": origin,
             "metrics": {
                 **compact({"start": _seconds(start), "end": _seconds(end)}),
                 **numeric_values(metrics or {}),
@@ -198,7 +260,7 @@ def normalize_span_type(value: str | None) -> str:
     if value in {"tool", "retriever", "retrieval"}:
         return "tool"
     if value in {"guardrail", "evaluator", "classifier", "score"}:
-        return "classifier"
+        return "function"
     return "task"
 
 

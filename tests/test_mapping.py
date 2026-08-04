@@ -183,6 +183,86 @@ def test_test_suite_input_output_and_assertions() -> None:
     }
 
 
+def test_every_opik_span_type_maps_to_a_braintrust_span_type() -> None:
+    # Opik's SpanType enum is exhaustively general/tool/llm/guardrail.
+    mapped = {
+        opik_type: span_event("trace-1", {"id": "span-1", "type": opik_type})["span_attributes"][
+            "type"
+        ]
+        for opik_type in ("general", "tool", "llm", "guardrail", "", "something-new")
+    }
+    assert mapped == {
+        "general": "task",
+        "tool": "tool",
+        "llm": "llm",
+        "guardrail": "function",
+        "": "task",
+        "something-new": "task",
+    }
+
+
+def test_opik_tags_map_to_native_braintrust_tags() -> None:
+    root, span = trace_events(
+        {
+            "id": "trace-1",
+            "start_time": "2026-01-01T00:00:00Z",
+            "tags": ["production", "  regression  ", ""],
+        },
+        [
+            {
+                "id": "span-1",
+                "trace_id": "trace-1",
+                "start_time": "2026-01-01T00:00:00Z",
+                "tags": ["regression", "retrieval"],
+            }
+        ],
+    )
+    # Opik tags both traces and spans in their own right, so each keeps its own.
+    assert root["tags"] == ["production", "regression"]
+    assert span["tags"] == ["regression", "retrieval"]
+    assert "tags" not in root["metadata"]["opik"]
+    assert "tags" not in span["metadata"]["opik"]
+
+    untagged = trace_event({"id": "trace-2", "start_time": "2026-01-01T00:00:00Z"})
+    assert "tags" not in untagged
+    assert "tags" not in span_event("trace-2", {"id": "span-2", "tags": []})
+
+    tagged_item = dataset_event({"id": "item-1", "tags": ["golden"], "data": {"input": {"x": 1}}})
+    assert tagged_item["tags"] == ["golden"]
+    assert "tags" not in dataset_event({"id": "item-2", "data": {"input": {"x": 1}}})
+
+
+def test_experiment_rows_inherit_their_dataset_item_tags() -> None:
+    # Braintrust's own eval framework puts the dataset row's tags on the eval
+    # span, so a migrated experiment row is tagged the same way.
+    root, _ = experiment_events(
+        {
+            "id": "result-1",
+            "dataset_item_id": "item-1",
+            "dataset_item_data": {"input": {"x": 1}},
+            "dataset_item_tags": ["golden", "edge-case"],
+            "feedback_scores": [{"name": "quality", "value": 0.9}],
+        }
+    )
+    assert root["tags"] == ["golden", "edge-case"]
+    # Tags must not leak into the input alongside the item's other data keys.
+    assert root["input"] == {"x": 1}
+    # The row also references the dataset row it evaluated, using the same id
+    # dataset_event produces so Braintrust can resolve it.
+    assert root["origin"] == {
+        "object_type": "dataset",
+        "id": "opik:dataset-item:item-1",
+    }
+    assert (
+        dataset_event({"id": "item-1", "data": {"input": {"x": 1}}})["id"] == (root["origin"]["id"])
+    )
+
+    untagged = experiment_events(
+        {"id": "result-2", "dataset_item_data": {"input": {"x": 1}}},
+    )[0]
+    assert "tags" not in untagged
+
+
 def test_trace_and_span_feedback_and_standard_metrics() -> None:
     trace = trace_event(
         {

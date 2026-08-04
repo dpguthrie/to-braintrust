@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from to_braintrust.source_mapping import dataset_origin, tag_list
 from to_braintrust.util import as_dict, compact, isoformat, jsonable, unix_seconds
 
 
@@ -175,6 +176,7 @@ def dataset_event(item: Any) -> dict[str, Any]:
             "id": source_id("dataset-item", item_id),
             "input": data_input(data),
             "expected": expected,
+            "tags": tag_list(raw.get("tags")),
             "metadata": {
                 **(data.get("metadata") or {}),
                 "opik": {"item_id": item_id},
@@ -207,6 +209,11 @@ def experiment_event(item: Any) -> dict[str, Any]:
         "input": input_value,
         "expected": data.get("expected_output", data.get("expected")),
         "output": output,
+        # Opik tags no experiment result of its own, so the row inherits its
+        # dataset item's tags, matching how Braintrust's eval framework puts the
+        # dataset row's tags on the eval span.
+        "tags": tag_list(raw.get("dataset_item_tags")),
+        "origin": dataset_origin("opik", raw.get("dataset_item_id")),
         "metrics": {
             **timing,
             **feedback_metrics,
@@ -333,12 +340,12 @@ def trace_event(
             "output": raw_trace.get("output"),
             "error": raw_trace.get("error_info"),
             "scores": scores or None,
+            "tags": tag_list(raw_trace.get("tags")),
             "metadata": {
                 **(raw_trace.get("metadata") or {}),
                 "opik": {
                     "trace_id": raw_trace["id"],
                     "project_name": raw_trace.get("project_name"),
-                    "tags": raw_trace.get("tags"),
                     "feedback_scores": raw_trace.get("feedback_scores"),
                     "aggregate_usage": raw_trace.get("usage"),
                     "aggregate_estimated_cost": raw_trace.get("total_estimated_cost"),
@@ -366,10 +373,12 @@ def span_event(trace_id: Any, span: Any) -> dict[str, Any]:
     root_id = source_id("trace", trace_id)
     parent_id = raw.get("parent_span_id")
     parent = source_id("span", parent_id) if parent_id else root_id
+    # Opik's SpanType enum is exhaustively general/tool/llm/guardrail; `general`
+    # and anything newer fall through to Braintrust's `task`.
     span_type = {
         "llm": "llm",
         "tool": "tool",
-        "guardrail": "classifier",
+        "guardrail": "function",
     }.get(str(raw.get("type", "")).lower(), "task")
     name = raw.get("name") or "Opik span"
     return compact(
@@ -384,6 +393,7 @@ def span_event(trace_id: Any, span: Any) -> dict[str, Any]:
             "output": raw.get("output"),
             "error": raw.get("error_info"),
             "scores": scores or None,
+            "tags": tag_list(raw.get("tags")),
             "metadata": {
                 **(raw.get("metadata") or {}),
                 "opik": {
@@ -391,7 +401,6 @@ def span_event(trace_id: Any, span: Any) -> dict[str, Any]:
                     "trace_id": trace_id,
                     "model": raw.get("model"),
                     "provider": raw.get("provider"),
-                    "tags": raw.get("tags"),
                     "feedback_scores": raw.get("feedback_scores"),
                     "duration_ms": raw.get("duration"),
                     "ttft_ms": raw.get("ttft"),

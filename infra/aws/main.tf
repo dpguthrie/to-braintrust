@@ -86,8 +86,16 @@ resource "aws_instance" "runner" {
     set -euxo pipefail
     dnf install -y git
     curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-    curl -fsSL https://bt.dev/cli/install.sh -o /tmp/install-bt.sh
-    XDG_BIN_HOME=/usr/local/bin bash /tmp/install-bt.sh --version 0.14.0
+    BT_VERSION=0.36.0
+    case "$(uname -m)" in
+      x86_64)  BT_ARCH=x86_64;  BT_SHA256=3741c164d7c56cdc3511648be7379399fc6a7e24970fce4750a935906b2bab34 ;;
+      aarch64) BT_ARCH=aarch64; BT_SHA256=a954f8c2ce7c52afc2c28ffd423f0716e029c4beb952af1b88a0d51dbbe35fdd ;;
+    esac
+    BT_TGZ="bt-$${BT_ARCH}-unknown-linux-gnu.tar.gz"
+    curl -fsSL -o "/tmp/$${BT_TGZ}" "https://github.com/braintrustdata/bt/releases/download/v$${BT_VERSION}/$${BT_TGZ}"
+    echo "$${BT_SHA256}  /tmp/$${BT_TGZ}" | sha256sum -c -
+    tar -xzf "/tmp/$${BT_TGZ}" -C /tmp
+    install -m 0755 "/tmp/bt-$${BT_ARCH}-unknown-linux-gnu/bt" /usr/local/bin/bt
     git clone --branch '${var.repo_ref}' '${var.repo_url}' /opt/to-braintrust
     cd /opt/to-braintrust
     UV_PROJECT_ENVIRONMENT=/opt/to-braintrust/.venv uv sync --frozen

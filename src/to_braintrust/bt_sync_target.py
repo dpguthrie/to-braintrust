@@ -48,7 +48,7 @@ class BtSyncTarget:
 
     async def check(self) -> None:
         if not shutil.which("bt"):
-            raise RuntimeError("The Braintrust CLI (`bt`) is not on PATH. Install bt >= 0.14.0.")
+            raise RuntimeError("The Braintrust CLI (`bt`) is not on PATH. Install bt >= 0.36.0.")
 
     async def create_project(self, name: str, description: str | None) -> str:
         del description
@@ -193,7 +193,8 @@ class BtSyncTarget:
                 "--no-input",
             ]
             if self.fresh:
-                command.append("--fresh")
+                # bt renamed `sync push --fresh` to `--force` after 0.14.
+                command.append("--force")
             process = await asyncio.create_subprocess_exec(
                 *command,
                 env=environment,

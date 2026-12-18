@@ -15,7 +15,7 @@ dependencies = [
   "httpx>=0.28,<1",
   "opik>=2.2.11,<3",
   "pydantic-settings>=2.10,<3",
-  "pyarrow>=18,<22",
+  "pyarrow>=18,<24",
   "rich>=14.1,<15",
   "typer>=0.16,<1",
 ]
@@ -25,7 +25,7 @@ to-braintrust = "to_braintrust.cli:app"
 
 [dependency-groups]
 dev = [
-  "pytest>=8.4,<9",
+  "pytest>=8.4,<10",
   "pytest-asyncio>=1.1,<2",
   "ruff>=0.12,<1",
 ]

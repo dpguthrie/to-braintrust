@@ -8,7 +8,7 @@ through a hosted migration service.
 ## Prerequisites
 
 - Python 3.13 and [`uv`](https://docs.astral.sh/uv/)
-- Braintrust CLI 0.14.0 or newer
+- Braintrust CLI 0.36.0 or newer
 - Read credentials for the selected source and write credentials for Braintrust
 
 Install the Braintrust CLI if it is not already available:

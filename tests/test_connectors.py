@@ -15,7 +15,9 @@ from to_braintrust.sources.langfuse import (
     LangfuseConnector,
     _normalize_blob_observation,
     _normalize_blob_score,
+    _observation_page_events,
     _prepare_blob_bundle,
+    _TraceRoots,
 )
 from to_braintrust.sources.langsmith import (
     LANGSMITH_BULK_FINGERPRINT,
@@ -1173,3 +1175,69 @@ def test_connector_credentials_are_source_specific() -> None:
         assert "LANGFUSE_PUBLIC_KEY" in str(exc)
     else:
         raise AssertionError("missing Langfuse credentials should fail")
+
+
+def test_langfuse_root_takes_trace_attributes_from_any_observation() -> None:
+    # Langfuse Python SDK v3's `update_trace` sets trace attributes on one span
+    # only. Here a child arrives first, on an earlier page, and the span that
+    # carries the attributes arrives later. The root must still get them.
+    roots = _TraceRoots()
+    child = {
+        "id": "obs-child",
+        "traceId": "trace-1",
+        "parentObservationId": "obs-turn",
+        "name": "retrieve",
+        "startTime": "2026-01-01T00:00:01Z",
+    }
+    turn = {
+        "id": "obs-turn",
+        "traceId": "trace-1",
+        "name": "meal-plan-turn",
+        "startTime": "2026-01-01T00:00:00Z",
+        "traceName": "meal-plan-turn",
+        "tags": ["production", "web"],
+        "userId": "user-7",
+        "sessionId": "session-3",
+        "release": "2026.01",
+    }
+    first_page = list(_observation_page_events([child], Window(), roots))
+    second_page = list(_observation_page_events([turn, dict(turn, id="obs-llm")], Window(), roots))
+
+    root, child_event = first_page
+    assert root["id"] == "langfuse:trace:trace-1"
+    assert root["is_root"] is True
+    assert root["_is_merge"] is True
+    assert root["span_attributes"]["name"] == "Langfuse trace"
+    assert "tags" not in root
+    assert child_event["root_span_id"] == root["id"]
+
+    # The update carries only what the root lacked, as a merge, and the
+    # attributes are not repeated for the next observation that has them.
+    update, turn_event, llm_event = second_page
+    assert update["id"] == root["id"]
+    assert update["_is_merge"] is True
+    assert update["span_attributes"]["name"] == "meal-plan-turn"
+    assert update["tags"] == ["production", "web"]
+    assert update["metadata"]["user_id"] == "user-7"
+    assert update["metadata"]["session_id"] == "session-3"
+    assert update["metadata"]["release"] == "2026.01"
+    assert turn_event["id"] == "langfuse:span:obs-turn"
+    assert llm_event["id"] == "langfuse:span:obs-llm"
+
+
+def test_langfuse_root_update_never_restores_placeholder_name() -> None:
+    roots = _TraceRoots()
+    named = {"id": "obs-1", "traceId": "trace-1", "traceName": "agent"}
+    tagged = {"id": "obs-2", "traceId": "trace-1", "tags": ["beta"]}
+    root, _, update, _ = list(_observation_page_events([named, tagged], Window(), roots))
+    assert root["span_attributes"]["name"] == "agent"
+    assert update["tags"] == ["beta"]
+    assert "name" not in update["span_attributes"]
+
+
+def test_langfuse_trace_roots_are_bounded() -> None:
+    roots = _TraceRoots(limit=2)
+    for trace_id in ("a", "b", "c"):
+        roots.add(trace_id, set())
+    assert roots.get("a") is None
+    assert roots.get("c") == set()

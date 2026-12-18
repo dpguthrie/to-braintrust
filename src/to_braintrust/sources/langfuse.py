@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import shutil
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable
 from datetime import UTC, datetime
 from importlib import import_module
@@ -33,6 +34,7 @@ from to_braintrust.source_mapping import (
     experiment_event,
     score_span_events,
     span_event,
+    tag_list,
 )
 from to_braintrust.sources.base import SourceConnector, registry
 from to_braintrust.sources.http import HttpSource
@@ -292,7 +294,9 @@ class LangfuseConnector(SourceConnector):
         *,
         cursor: str | None,
         window: Window,
+        roots: _TraceRoots | None = None,
     ) -> AsyncIterator[Page]:
+        roots = roots if roots is not None else _TraceRoots()
         phase, phase_cursor = _phase_cursor(cursor)
         page_number = 1
         if phase == "observations":
@@ -306,7 +310,7 @@ class LangfuseConnector(SourceConnector):
                 yield Page(
                     f"observations:{page.cursor}",
                     next_cursor,
-                    _observation_page_events(page.items, window),
+                    _observation_page_events(page.items, window, roots),
                     page_number,
                     page.total,
                     source_count=page.count,
@@ -407,12 +411,13 @@ class LangfuseConnector(SourceConnector):
         )
         page_number = 1
         legacy_milliseconds = _legacy_blob_milliseconds(integration)
+        roots = _TraceRoots()
         for index in range(start_index, len(phases)):
             name, payload = phases[index]
             current_cursor = nested_cursor if index == start_index else None
             next_phase = phases[index + 1][0] if index + 1 < len(phases) else None
             if name in {"api", "head", "tail"}:
-                pages = self._log_pages(cursor=current_cursor, window=payload)
+                pages = self._log_pages(cursor=current_cursor, window=payload, roots=roots)
             else:
                 parquet = parquet_dataset_pages(
                     payload,
@@ -429,6 +434,7 @@ class LangfuseConnector(SourceConnector):
                                     for row in page.items
                                 ),
                                 window,
+                                roots,
                             ),
                         )
                         async for page in parquet
@@ -758,35 +764,97 @@ def _map_page(page: Page, items: Iterable[dict[str, Any]]) -> Page:
     )
 
 
+class _TraceRoots:
+    """Remember, per trace, which synthetic-root fields have been written.
+
+    Langfuse only guarantees trace attributes (name, tags, user, session,
+    release) on the observation where the app set them. Python SDK v3's
+    `update_trace`, for example, writes them onto a single span, and that span
+    rarely arrives first. Roots are therefore written as merges: the first
+    sighting creates the root, and later observations that carry a field the
+    root still lacks add just that field. Fields never repeat, so traces whose
+    SDK copies attributes onto every observation still get one root row.
+
+    Bounded so memory stays flat on large projects. Langfuse returns a trace's
+    observations close together, so evicting old traces costs nothing in
+    practice; an evicted trace seen again only re-sends its placeholder root.
+    """
+
+    def __init__(self, limit: int = 200_000) -> None:
+        self.limit = limit
+        self._written: OrderedDict[str, set[str]] = OrderedDict()
+
+    def get(self, trace_id: str) -> set[str] | None:
+        written = self._written.get(trace_id)
+        if written is not None:
+            self._written.move_to_end(trace_id)
+        return written
+
+    def add(self, trace_id: str, fields: set[str]) -> None:
+        self._written[trace_id] = fields
+        if len(self._written) > self.limit:
+            self._written.popitem(last=False)
+
+
+def _trace_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        name: value
+        for name, value in {
+            "name": raw.get("traceName"),
+            "tags": tag_list(raw.get("tags")),
+            "release": raw.get("release"),
+            "user_id": raw.get("userId"),
+            "session_id": raw.get("sessionId"),
+        }.items()
+        if value not in (None, "")
+    }
+
+
+def _root_event(trace_id: str, fields: dict[str, Any], *, placeholder: bool) -> dict[str, Any]:
+    # The observations endpoint has no authoritative trace envelope.
+    # Child timing remains exact; synthetic roots intentionally omit it.
+    event = span_event(
+        "langfuse",
+        trace_id=trace_id,
+        span_id=trace_id,
+        name=str(fields.get("name") or "Langfuse trace"),
+        # Langfuse tags belong to the trace, so they land once on the root
+        # rather than being repeated on every span in the trace.
+        tags=fields.get("tags"),
+        metadata={
+            "release": fields.get("release"),
+            "user_id": fields.get("user_id"),
+            "session_id": fields.get("session_id"),
+            "langfuse": {"synthetic_root": True},
+        },
+    )
+    if not placeholder and "name" not in fields:
+        # Never overwrite a real trace name with the placeholder.
+        del event["span_attributes"]["name"]
+    event["_is_merge"] = True
+    return event
+
+
 def _observation_page_events(
     items: Iterable[dict[str, Any]],
     window: Window,
+    roots: _TraceRoots | None = None,
 ) -> Iterable[dict[str, Any]]:
-    seen: set[str] = set()
+    roots = roots if roots is not None else _TraceRoots()
     for raw in items:
         if not _selected_observation(raw, window):
             continue
         trace_id = str(raw.get("traceId") or raw.get("trace_id") or raw["id"])
-        if trace_id not in seen:
-            seen.add(trace_id)
-            # The observations endpoint has no authoritative trace envelope.
-            # Child timing remains exact; synthetic roots intentionally omit it.
-            yield span_event(
-                "langfuse",
-                trace_id=trace_id,
-                span_id=trace_id,
-                name=str(raw.get("traceName") or "Langfuse trace"),
-                # Langfuse tags belong to the trace and are only denormalized
-                # onto observations, so they land once on the root rather than
-                # being repeated on every span in the trace.
-                tags=raw.get("tags"),
-                metadata={
-                    "release": raw.get("release"),
-                    "user_id": raw.get("userId"),
-                    "session_id": raw.get("sessionId"),
-                    "langfuse": {"synthetic_root": True},
-                },
-            )
+        fields = _trace_fields(raw)
+        written = roots.get(trace_id)
+        if written is None:
+            roots.add(trace_id, set(fields))
+            yield _root_event(trace_id, fields, placeholder=True)
+        else:
+            missing = {name: value for name, value in fields.items() if name not in written}
+            if missing:
+                written.update(missing)
+                yield _root_event(trace_id, missing, placeholder=False)
         yield _observation(raw, trace_id)
 
 

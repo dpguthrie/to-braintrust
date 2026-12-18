@@ -1,7 +1,7 @@
 # AWS runner
 
 This creates an outbound-only Amazon Linux 2023 Graviton runner with Python 3.13
-via `uv`, `bt` 0.14.0, and an encrypted 250 GB gp3 root volume. There is no
+via `uv`, `bt` 0.36.0, and an encrypted 250 GB gp3 root volume. There is no
 inbound SSH rule; connect with AWS Systems Manager.
 
 ```bash
